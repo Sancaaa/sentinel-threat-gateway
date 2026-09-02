@@ -1,0 +1,138 @@
+{
+  "scenarios": {
+    "scenario_1_apk_trojan": {
+      "name": "APK Trojan (Modus Undangan Pernikahan / Tilang Elektronik)",
+      "description": "File APK berbahaya yang disamarkan, dideteksi oleh 48 mesin Antivirus sebagai SpyBanker pencuri SMS OTP.",
+      "payload": {
+        "scan_id": "STN-2026-MOCK-001",
+        "filename": "Surat_Undangan_Pernikahan_Digital.apk",
+        "file_type_detected": "application/vnd.android.package-archive",
+        "file_extension_claimed": ".apk",
+        "is_extension_mismatch": false,
+        "sha256": "8f48b11c953503f8a6509930f40d39e38f972b2258ea3cc692e85eb6f6f96614",
+        "risk_level": "CRITICAL",
+        "source_channel": "WhatsApp",
+        "threat_findings": {
+          "virustotal": {
+            "positives": 48,
+            "total_engines": 72,
+            "top_malware_names": [
+              "Android.Trojan.SpyBanker",
+              "Trojan-SMS.AndroidOS.Agent",
+              "Spyware.Banker.Gen"
+            ]
+          },
+          "url_scan": null,
+          "dom_heuristics": null,
+          "magic_bytes_check": {
+            "status": "MATCH",
+            "header_hex": "504B0304"
+          }
+        }
+      }
+    },
+    "scenario_2_pdf_phishing": {
+      "name": "PDF Berisi Tautan Phishing + Form Password",
+      "description": "Dokumen PDF surat tagihan resmi yang di dalamnya menyematkan link ke domain phishing dengan input password.",
+      "payload": {
+        "scan_id": "STN-2026-MOCK-002",
+        "filename": "Tagihan_BPJS_Kesehatan_Maret.pdf",
+        "file_type_detected": "application/pdf",
+        "file_extension_claimed": ".pdf",
+        "is_extension_mismatch": false,
+        "sha256": "3a7b1c4e95d820f1a6509930f40d39e38f972b2258ea3cc692e85eb6f6f96622",
+        "risk_level": "HIGH",
+        "source_channel": "Telegram",
+        "threat_findings": {
+          "virustotal": {
+            "positives": 0,
+            "total_engines": 70
+          },
+          "extracted_links": [
+            "http://verifikasi-akun-bpjs-update2026.xyz/login"
+          ],
+          "dom_heuristics": {
+            "target_url": "http://verifikasi-akun-bpjs-update2026.xyz/login",
+            "domain": "verifikasi-akun-bpjs-update2026.xyz",
+            "page_title": "Portal Verifikasi Akun BPJS",
+            "has_password_field": true,
+            "is_phishing_suspected": true,
+            "indicators": [
+              "Domain menggunakan TLD berisiko tinggi: .xyz",
+              "Nama domain memuat kata kunci institusi: bpjs",
+              "Ditemukan formulir input kata sandi (Password Field)."
+            ],
+            "risk_verdict": "PHISHING_RISK"
+          },
+          "google_safebrowsing": {
+            "is_threat": true,
+            "threat_type": "SOCIAL_ENGINEERING",
+            "details": "Terdeteksi sebagai SOCIAL_ENGINEERING oleh Google Safe Browsing."
+          }
+        }
+      }
+    },
+    "scenario_3_fake_extension": {
+      "name": "File Ekstensi Palsu (Menyamar Sebagai PDF padahal APK)",
+      "description": "Pelaku menamai file dengan ekstensi .pdf, namun Magic Bytes biner adalah file ZIP/APK Android.",
+      "payload": {
+        "scan_id": "STN-2026-MOCK-003",
+        "filename": "Bukti_Transfer_Bank_BCA.pdf",
+        "file_type_detected": "application/vnd.android.package-archive",
+        "file_extension_claimed": ".pdf",
+        "is_extension_mismatch": true,
+        "sha256": "5c98d22e847103f8a6509930f40d39e38f972b2258ea3cc692e85eb6f6f96699",
+        "risk_level": "CRITICAL",
+        "source_channel": "WhatsApp",
+        "threat_findings": {
+          "magic_bytes_check": {
+            "status": "MISMATCH_DANGER",
+            "claimed_type": "PDF (Adobe Acrobat)",
+            "actual_binary_type": "Android APK / Executable Package",
+            "header_hex": "504B0304"
+          },
+          "virustotal": {
+            "positives": 39,
+            "total_engines": 70,
+            "top_malware_names": [
+              "Android.FakeDoc.B",
+              "Trojan.Dropper.Agent"
+            ]
+          }
+        }
+      }
+    },
+    "scenario_4_clean_file": {
+      "name": "File Dokumen Bersih / Aman",
+      "description": "File dokumen legal yang tidak memiliki malware, macro jahat, maupun tautan mencurigakan.",
+      "payload": {
+        "scan_id": "STN-2026-MOCK-004",
+        "filename": "Jadwal_Hackathon_2026.pdf",
+        "file_type_detected": "application/pdf",
+        "file_extension_claimed": ".pdf",
+        "is_extension_mismatch": false,
+        "sha256": "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+        "risk_level": "SAFE",
+        "source_channel": "WhatsApp",
+        "threat_findings": {
+          "magic_bytes_check": {
+            "status": "MATCH",
+            "header_hex": "25504446"
+          },
+          "virustotal": {
+            "positives": 0,
+            "total_engines": 71
+          },
+          "extracted_links": [
+            "https://hackathon.google.com/rules"
+          ],
+          "dom_heuristics": {
+            "has_password_field": false,
+            "is_phishing_suspected": false,
+            "risk_verdict": "LOW_RISK"
+          }
+        }
+      }
+    }
+  }
+}

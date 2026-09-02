@@ -1,0 +1,115 @@
+{
+  "info": {
+    "name": "SENTINEL Threat Gateway - Mock & Test Suite",
+    "description": "Postman Collection for testing SENTINEL Gateway scenarios and Mock Server responses (Hackathon 24h).",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "item": [
+    {
+      "name": "0. Health Check",
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "http://localhost:8080/health",
+          "protocol": "http",
+          "host": ["localhost"],
+          "port": "8080",
+          "path": ["health"]
+        }
+      }
+    },
+    {
+      "name": "1. Scenario 1 - APK Trojan (Undangan Pernikahan)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"filename\": \"Surat_Undangan_Pernikahan_Digital.apk\",\n  \"scenario\": \"scenario_1_apk_trojan\"\n}"
+        },
+        "url": {
+          "raw": "http://localhost:8080/api/scan",
+          "protocol": "http",
+          "host": ["localhost"],
+          "port": "8080",
+          "path": ["api", "scan"]
+        }
+      }
+    },
+    {
+      "name": "2. Scenario 2 - PDF Phishing (Tagihan BPJS)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"filename\": \"Tagihan_BPJS_Kesehatan_Maret.pdf\",\n  \"scenario\": \"scenario_2_pdf_phishing\"\n}"
+        },
+        "url": {
+          "raw": "http://localhost:8080/api/scan",
+          "protocol": "http",
+          "host": ["localhost"],
+          "port": "8080",
+          "path": ["api", "scan"]
+        }
+      }
+    },
+    {
+      "name": "3. Scenario 3 - Fake Extension (BCA Transfer PDF -> APK)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"filename\": \"Bukti_Transfer_Bank_BCA.pdf\",\n  \"scenario\": \"scenario_3_fake_extension\"\n}"
+        },
+        "url": {
+          "raw": "http://localhost:8080/api/scan",
+          "protocol": "http",
+          "host": ["localhost"],
+          "port": "8080",
+          "path": ["api", "scan"]
+        }
+      }
+    },
+    {
+      "name": "4. Scenario 4 - Clean File (Jadwal Hackathon PDF)",
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"filename\": \"Jadwal_Hackathon_2026.pdf\",\n  \"scenario\": \"scenario_4_clean_file\"\n}"
+        },
+        "url": {
+          "raw": "http://localhost:8080/api/scan",
+          "protocol": "http",
+          "host": ["localhost"],
+          "port": "8080",
+          "path": ["api", "scan"]
+        }
+      }
+    }
+  ]
+}
