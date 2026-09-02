@@ -1,6 +1,36 @@
 # SENTINEL Threat Gateway
 
-Panduan instalasi dan cara menjalankan modul analisis ancaman serta mock server untuk pengujian lokal.
+Gateway penyaring ancaman keamanan (malware, phishing, dan pemalsuan ekstensi file) untuk platform pesan instan WhatsApp dan Telegram dengan verifikasi multi-tahap dan orkestrasi peringatan berbasis LLM.
+
+---
+
+## Arsitektur Sistem
+
+```text
+[ Pengguna WhatsApp / Telegram ]
+               │
+               ▼
+[ Fase 0: Gateway Edge Filtering ]
+  ├── Teks Biasa ───────────► Abaikan (Privasi Terjaga)
+  └── File / Link Terdeteksi ► Teruskan ke Pipeline Analisis
+               │
+               ▼
+[ Fase 1: Cache & Triage ] (Hash SHA-256 & Pengecekan Magic Bytes)
+               │
+               ▼
+[ Fase 2: Ekstraksi Dokumen ] (Bongkar Hyperlink dari PDF/Word)
+        ┌──────┴──────┐
+(File APK/EXE/ZIP)   (Link URL)
+        ▼             ▼
+[ Fase 4: Heavy Duty ] [ Fase 3: URL Scan ]
+(VirusTotal v3 API)   (DOM Heuristics & Google Safe Browsing)
+        └──────┬──────┘
+               ▼
+[ Fase 5: Hermes LLM Agent ] (Penyusunan Peringatan Bahasa Manusia)
+               │
+               ▼
+[ Kirim Peringatan ke Pengguna ]
+```
 
 ---
 
@@ -12,47 +42,47 @@ Panduan instalasi dan cara menjalankan modul analisis ancaman serta mock server 
 
 ---
 
-## 2. Instalasi Dependensi
+## 2. Instalasi
 
-Buka terminal di direktori proyek dan jalankan perintah berikut:
+Clone repository dan pasang dependensi yang diperlukan:
 
 ```bash
+git clone https://github.com/Sancaaa/sentinel-threat-gateway.git
+cd sentinel-threat-gateway
 pip install -r requirements.txt
 ```
-
-Paket yang terpasang meliputi:
-* `requests`: Klien HTTP untuk memanggil API eksternal.
-* `beautifulsoup4`: Parser HTML untuk analisis heuristik phishing pada DOM web.
-* `pypdf`: Parser dokumen PDF untuk ekstraksi tautan tersembunyi.
-* `google-genai`: SDK resmi untuk orkestrasi peringatan Hermes AI.
 
 ---
 
 ## 3. Konfigurasi Environment Variable
 
-Buat file `.env` atau atur environment variable di terminal sebelum menjalankan skrip integrasi publik:
+Salin file template `.env.example` menjadi `.env`:
 
 ```bash
-# Windows PowerShell
-$env:VIRUSTOTAL_API_KEY="masukkan_api_key_virustotal_disini"
-$env:GOOGLE_SAFEBROWSING_API_KEY="masukkan_api_key_safebrowsing_disini"
-$env:GEMINI_API_KEY="masukkan_api_key_gemini_disini"
-
 # Linux / macOS / Git Bash
-export VIRUSTOTAL_API_KEY="masukkan_api_key_virustotal_disini"
-export GOOGLE_SAFEBROWSING_API_KEY="masukkan_api_key_safebrowsing_disini"
-export GEMINI_API_KEY="masukkan_api_key_gemini_disini"
+cp .env.example .env
+
+# Windows PowerShell
+copy .env.example .env
 ```
 
-Catatan: Untuk menjalankan Mock Server dan pengujian lokal dasar, API Key di atas bersifat opsional.
+Isi variabel berikut di dalam file `.env`:
+
+```ini
+VIRUSTOTAL_API_KEY=masukkan_api_key_virustotal_disini
+GOOGLE_SAFEBROWSING_API_KEY=masukkan_api_key_safebrowsing_disini
+GEMINI_API_KEY=masukkan_api_key_gemini_disini
+```
+
+Catatan: Untuk pengujian lokal menggunakan Mock Server, API Key di atas tidak wajib diisi.
 
 ---
 
-## 4. Cara Menjalankan Mock Server
+## 4. Menjalankan Mock Server
 
-Mock server digunakan untuk pengujian respons instan tanpa bergantung pada kuota atau keterlambatan antrean API publik.
+Mock server digunakan untuk pengujian respons instan (0 ms latency) tanpa memakan kuota API publik. Sangat berguna untuk kebutuhan perekaman video demo atau pengujian alur bot.
 
-Jalankan server dengan perintah:
+Jalankan perintah:
 
 ```bash
 python mock_server/mock_server.py
@@ -61,64 +91,64 @@ python mock_server/mock_server.py
 Server akan aktif di `http://localhost:8080`.
 
 ### Endpoint yang Tersedia:
-* `GET /health` : Memeriksa status kesehatan server.
-* `GET /api/scenarios` : Menampilkan seluruh daftar skenario dummy yang tersedia.
-* `GET /api/scenario/{scenario_key}` : Mengambil detail payload dan respons alert spesifik.
-* `POST /api/scan` : Mengirim request simulasi file scan.
+* `GET /health` : Cek status server.
+* `GET /api/scenarios` : Daftar seluruh skenario pengujian.
+* `GET /api/scenario/{scenario_key}` : Ambil payload teknis dan pesan alert spesifik.
+* `POST /api/scan` : Simulasi scanning file berdasarkan nama file atau tipe skenario.
 
-### Pilihan Skenario Pengujian:
+### 4 Skenario Pengujian:
 1. `scenario_1_apk_trojan`: Deteksi file APK Trojan bermodus undangan pernikahan/surat tilang.
-2. `scenario_2_pdf_phishing`: Deteksi dokumen PDF berisi form login dan password phishing.
-3. `scenario_3_fake_extension`: Deteksi penyamaran ekstensi file (file PDF palsu yang berisi biner APK).
-4. `scenario_4_clean_file`: Verifikasi dokumen PDF legal tanpa ancaman keamanan.
+2. `scenario_2_pdf_phishing`: Deteksi file PDF berisi tautan phishing dengan form input password.
+3. `scenario_3_fake_extension`: Deteksi file berekstensi palsu (file `.pdf` yang sebenarnya adalah binary APK).
+4. `scenario_4_clean_file`: Verifikasi dokumen sah yang bersih dari ancaman.
 
 ---
 
 ## 5. Pengujian dengan Postman
 
 1. Buka aplikasi Postman.
-2. Klik tombol **Import** di pojok kiri atas.
+2. Klik tombol **Import**.
 3. Pilih file `mock_server/SENTINEL_Postman_Collection.json`.
-4. Jalankan request yang tersedia di dalam koleksi untuk menguji masing-masing skenario.
+4. Jalankan request yang tersedia untuk memicu respons tiap skenario secara instan.
 
 ---
 
-## 6. Cara Menjalankan Unit Test Micro-Scripts
+## 6. Menjalankan Unit Test Micro-Scripts
 
-Untuk memverifikasi fungsi ekstraktor tautan, perhitungan hash SHA-256, dan parser DOM heuristik:
+Untuk menguji modul ekstraksi URL, perhitungan hash, dan heuristik DOM lokal:
 
 ```bash
 python scripts/test_micro_scripts.py
 ```
 
-Output yang diharapkan:
+---
+
+## 7. Struktur Direktori
 
 ```text
-[TEST 1] Testing SHA-256 calculation...
-[OK] Hash generated: ...
-
-[TEST 2] Testing DOM Heuristics on Mock URL...
-[OK] Heuristic result: SUSPICIOUS
-     Indicators: ['Domain menggunakan TLD berisiko tinggi: .xyz', ...]
-
-[SUCCESS] All micro-script unit tests passed!
+sentinel-threat-gateway/
+├── docs/
+│   ├── VIRUSTOTAL_SAFEBROWSING_API_DOSSIER.md  # Spesifikasi teknis API VirusTotal v3 & Safe Browsing
+│   └── HERMES_PROMPT_ENGINEERING.md            # System Prompt dan format JSON untuk LLM Hermes
+├── scripts/
+│   ├── vt_client.py                           # Klien API VirusTotal v3 (Hash lookup & upload)
+│   ├── safebrowsing_client.py                 # Klien Google Safe Browsing v4
+│   ├── dom_phishing_detector.py               # Analisis heuristik DOM HTML (Deteksi form password)
+│   ├── pdf_link_extractor.py                  # Ekstraktor hyperlink dari file PDF
+│   └── test_micro_scripts.py                  # Skrip pengujian otomatis modul lokal
+├── mock_server/
+│   ├── dummy_payloads.json                    # Dataset 4 skenario ancaman untuk simulasi
+│   ├── mock_server.py                         # HTTP Mock Server lokal
+│   └── SENTINEL_Postman_Collection.json       # Koleksi pengujian siap impor di Postman
+├── .env.example                               # Template konfigurasi environment variable
+├── .gitignore                                 # Konfigurasi pengabaian file Git
+├── LICENSE                                    # Lisensi MIT
+├── README.md                                  # Dokumentasi utama proyek
+└── requirements.txt                           # Daftar dependensi Python
 ```
 
 ---
 
-## 7. Struktur Direktori Proyek
+## 8. Lisensi
 
-* `docs/`
-  * `VIRUSTOTAL_SAFEBROWSING_API_DOSSIER.md`: Dokumentasi spesifikasi API VirusTotal v3 dan Google Safe Browsing v4.
-  * `HERMES_PROMPT_ENGINEERING.md`: Spesifikasi System Prompt dan format JSON untuk modul Hermes AI.
-* `scripts/`
-  * `vt_client.py`: Modul pengecekan hash dan upload file ke VirusTotal API v3.
-  * `safebrowsing_client.py`: Modul pemindaian URL menggunakan Google Safe Browsing API v4.
-  * `dom_phishing_detector.py`: Modul analisis DOM HTML untuk deteksi formulir pencurian password.
-  * `pdf_link_extractor.py`: Modul ekstraksi hyperlink dari file PDF.
-  * `test_micro_scripts.py`: Skrip pengujian otomatis untuk modul lokal.
-* `mock_server/`
-  * `mock_server.py`: Server HTTP lokal untuk simulasi alur scanning.
-  * `dummy_payloads.json`: Data pengujian 4 skenario ancaman.
-  * `SENTINEL_Postman_Collection.json`: Koleksi request pengujian untuk Postman.
-* `requirements.txt`: Daftar dependensi Python.
+Proyek ini dilisensikan di bawah lisensi MIT. Lihat file [LICENSE](LICENSE) untuk informasi lebih lanjut.
