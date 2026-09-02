@@ -11,8 +11,24 @@ app.use(express.json());
 
 const SENTINEL_API_URL = "http://127.0.0.1:8000/webhook/ingest";
 let sock;
-let isProtected = false; // Status perlindungan Sentinel
+const ACTIVE_USERS_FILE = path.join(__dirname, 'wa_active_users.json');
+let activeUsers = [];
 
+function loadActiveUsers() {
+    if (fs.existsSync(ACTIVE_USERS_FILE)) {
+        try {
+            activeUsers = JSON.parse(fs.readFileSync(ACTIVE_USERS_FILE, 'utf8'));
+        } catch (e) {
+            console.error("Gagal membaca wa_active_users.json", e);
+        }
+    }
+}
+
+function saveActiveUsers(users) {
+    fs.writeFileSync(ACTIVE_USERS_FILE, JSON.stringify(users), 'utf8');
+}
+
+loadActiveUsers();
 // [C5 FIX] API Key untuk autentikasi endpoint send-message.
 // Harus sama dengan SENTINEL_WEBHOOK_API_KEY di .env agar hanya
 // pipeline core yang bisa mengirim pesan via gateway ini.
@@ -72,30 +88,27 @@ async function connectToWA() {
         let text = msg.message.conversation || msg.message.extendedTextMessage?.text || "";
 
         // ==========================================
-        // COMMAND HANDLING (Opt-in / Opt-out)
+        // COMMAND HANDLING (Opt-in / Opt-out Publik)
         // ==========================================
-        // Memastikan command hanya bisa dijalankan oleh pemilik akun (dari device sendiri atau nomor sendiri)
-        const isFromOwner = msg.key.fromMe || sender_id === sock.user.id;
-
-        if (text === "/startSentinel" && isFromOwner) {
-            isProtected = true;
-            await sock.sendMessage(sender_id, { text: "✅ **Perlindungan SENTINEL Diaktifkan.**\nSistem kini memantau tautan & file yang masuk.\nKetik */stopSentinel* untuk mematikan dan mencabut akses sesi." });
+        
+        if (text === "/startSentinel") {
+            if (!activeUsers.includes(sender_id)) {
+                activeUsers.push(sender_id);
+                saveActiveUsers(activeUsers);
+            }
+            await sock.sendMessage(sender_id, { text: "✅ **Perlindungan SENTINEL Diaktifkan.**\nSistem kini memantau tautan & file yang masuk ke chat ini.\nKetik */stopSentinel* untuk mematikan layanan." });
             return;
         }
 
-        if (text === "/stopSentinel" && isFromOwner) {
-            isProtected = false;
-            await sock.sendMessage(sender_id, { text: "🔴 **Perlindungan SENTINEL Dimatikan.**\nMencabut akses (logout) dari server..." });
-            
-            // Logout secara kriptografis & hapus folder sesi
-            await sock.logout();
-            fs.rmSync('auth_info_baileys', { recursive: true, force: true });
-            console.log("Sesi WA dihapus atas perintah /stopSentinel. Server harus di-restart untuk pairing baru.");
-            process.exit(0);
+        if (text === "/stopSentinel") {
+            activeUsers = activeUsers.filter(id => id !== sender_id);
+            saveActiveUsers(activeUsers);
+            await sock.sendMessage(sender_id, { text: "🔴 **Perlindungan SENTINEL Dimatikan.**\nKami tidak lagi memantau chat Anda." });
+            return;
         }
 
-        // Jika perlindungan belum diaktifkan atau pengirim adalah bot sendiri (loop), abaikan chat
-        if (!isProtected || msg.key.fromMe) return;
+        // Jika chat ini belum diaktifkan layanannya, atau pesan dari bot sendiri (loop), abaikan
+        if (!activeUsers.includes(sender_id) || msg.key.fromMe) return;
 
         // ==========================================
         // THREAT DETECTION ENGINE
@@ -147,7 +160,7 @@ async function connectToWA() {
 // [C5 FIX] Endpoint send-message sekarang dilindungi oleh API Key authentication middleware
 app.post('/api/send-message', authenticateApiKey, async (req, res) => {
     const { number, message } = req.body;
-    if (!sock || !isProtected) return res.status(500).send({ error: "Sistem belum aktif" });
+    if (!sock) return res.status(500).send({ error: "Sistem belum siap" });
 
     // Validasi input
     if (!number || !message) {
