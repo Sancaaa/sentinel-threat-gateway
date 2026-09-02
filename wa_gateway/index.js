@@ -152,6 +152,8 @@ async function connectToWA() {
                     }
                 }
 
+                console.log(`[WA Gateway] Terdeteksi link/file dari: ${senderName}`);
+
                 // Kirim ke Sentinel Core (Tidak peduli sender_id-nya apa, karena nanti dibroadcast ke Admin)
                 await axios.post(SENTINEL_API_URL, {
                     sender_id: sender_id, // Sentinel Core memerlukan parameter ini, tapi respon akan di-broadcast
