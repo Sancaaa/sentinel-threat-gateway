@@ -71,7 +71,9 @@ Isi variabel berikut di dalam file `.env`:
 ```ini
 VIRUSTOTAL_API_KEY=masukkan_api_key_virustotal_disini
 GOOGLE_SAFEBROWSING_API_KEY=masukkan_api_key_safebrowsing_disini
-GEMINI_API_KEY=masukkan_api_key_gemini_disini
+DEEPSEEK_API_KEY=masukkan_api_key_deepseek_disini
+SENTINEL_WEBHOOK_API_KEY=masukkan_key_acak_yang_kuat
+SENTINEL_QUARANTINE_DIR=./quarantine
 ```
 
 Catatan: Untuk pengujian lokal menggunakan Mock Server, API Key di atas tidak wajib diisi.

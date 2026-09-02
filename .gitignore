@@ -68,4 +68,10 @@ venv.bak/
 # Operating System Files
 .DS_Store
 Thumbs.db
+
+# Sentinel Specific (H8 FIX)
 node_modules/
+temp_*
+auth_info_baileys/
+tele_active_users.json
+quarantine/

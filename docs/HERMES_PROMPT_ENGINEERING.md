@@ -1,7 +1,7 @@
 # 🧠 Hermes Agent - Prompt Engineering Specification (Fase 5)
 **Disusun oleh:** Anggota 3 (AI Prompter & Tech Writer)  
 **Untuk:** Anggota 1 (Pipeline Integrator)  
-**Model Target:** Gemini 1.5/2.0 Flash, GPT-4o-mini, atau Groq Llama-3-70B  
+**Model Target:** DeepSeek (via OpenAI compatible endpoint)  
 
 ---
 
@@ -150,20 +150,27 @@ File *Proposal_Kegiatan_2026.pdf* telah dipindai dan dinyatakan *bersih* dari an
 ```python
 import os
 import json
-from google import genai
-
-client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
+from openai import OpenAI
 
 SYSTEM_PROMPT = """... (isi dari system prompt di atas) ..."""
 
 def generate_hermes_alert(scan_result_json: dict) -> str:
-    response = client.models.generate_content(
-        model="gemini-2.0-flash",
-        contents=f"Buatkan pesan peringatan keamanan berdasarkan laporan JSON berikut:\n\n{json.dumps(scan_result_json, indent=2)}",
-        config={
-            "system_instruction": SYSTEM_PROMPT,
-            "temperature": 0.2
-        }
+    api_key = os.getenv("DEEPSEEK_API_KEY", "")
+    client = OpenAI(
+        api_key=api_key,
+        base_url="https://api.deepseek.com"
     )
-    return response.text
+    
+    user_prompt = f"Buatkan pesan peringatan keamanan berdasarkan laporan JSON berikut:\n\n{json.dumps(scan_result_json, indent=2)}"
+    
+    response = client.chat.completions.create(
+        model="deepseek-chat",
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt}
+        ],
+        max_tokens=500,
+        temperature=0.2
+    )
+    return response.choices[0].message.content.strip()
 ```

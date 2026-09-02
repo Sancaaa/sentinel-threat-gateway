@@ -18,13 +18,33 @@ if not WEBHOOK_API_KEY:
 bot = telebot.TeleBot(TOKEN)
 SENTINEL_URL = "http://127.0.0.1:8000/webhook/ingest"
 
-# Database In-Memory sederhana untuk mencatat siapa yang sudah Opt-In
-active_users = set()
+# H7 FIX: Persistent Database untuk mencatat siapa yang sudah Opt-In
+ACTIVE_USERS_FILE = os.path.abspath("tele_active_users.json")
+import json
+
+def load_active_users():
+    if os.path.exists(ACTIVE_USERS_FILE):
+        try:
+            with open(ACTIVE_USERS_FILE, "r") as f:
+                return set(json.load(f))
+        except Exception as e:
+            print(f"Gagal memuat active_users: {e}")
+    return set()
+
+def save_active_users(users_set):
+    try:
+        with open(ACTIVE_USERS_FILE, "w") as f:
+            json.dump(list(users_set), f)
+    except Exception as e:
+        print(f"Gagal menyimpan active_users: {e}")
+
+active_users = load_active_users()
 
 @bot.message_handler(commands=['startSentinel'])
 def handle_start(message):
     chat_id = str(message.chat.id)
     active_users.add(chat_id)
+    save_active_users(active_users)
     bot.reply_to(message, "✅ **Perlindungan SENTINEL Diaktifkan.**\n\nSistem kini akan otomatis memantau dan menganalisis setiap tautan/file mencurigakan yang Anda kirimkan ke sini.\n\nKetik `/stopSentinel` kapan saja untuk mematikan perlindungan dan menghapus sesi Anda.", parse_mode="Markdown")
 
 @bot.message_handler(commands=['stopSentinel'])
@@ -32,6 +52,7 @@ def handle_stop(message):
     chat_id = str(message.chat.id)
     if chat_id in active_users:
         active_users.remove(chat_id)
+        save_active_users(active_users)
     bot.reply_to(message, "🔴 **Perlindungan SENTINEL Dimatikan.**\n\nSesi Anda telah dihapus. Kami tidak lagi memproses pesan Anda.\nKlik atau kirim `/startSentinel` untuk terhubung kembali.", parse_mode="Markdown")
 
 @bot.message_handler(content_types=['text', 'document'])

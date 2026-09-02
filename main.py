@@ -13,6 +13,7 @@ from typing import List
 from scripts.pdf_link_extractor import extract_links_from_pdf
 from scripts.vt_client import check_file_hash_vt, upload_and_scan_file_vt
 from scripts.dom_phishing_detector import analyze_url_heuristics
+from scripts.safebrowsing_client import check_url_safebrowsing
 from scripts.ai_hermes import generate_hermes_alert
 
 app = FastAPI(title="SENTINEL Core Pipeline")
@@ -132,13 +133,26 @@ async def process_threat_pipeline(sender_id: str, platform: str, file_path: str 
 
         if extracted_urls:
             print("[Lapis 3] Menganalisis URL...")
-            dom_results = []
+            url_results = []
             for url in extracted_urls:
+                # Cek Heuristik
                 heuristics = analyze_url_heuristics(url)
-                dom_results.append(heuristics)
-                if heuristics.get("risk_verdict") == "PHISHING_RISK":
+                
+                # Cek Google Safe Browsing (H1 Fix)
+                gsb_result = check_url_safebrowsing(url)
+                
+                url_data = {
+                    "url": url,
+                    "heuristics": heuristics,
+                    "safe_browsing": gsb_result
+                }
+                
+                url_results.append(url_data)
+                
+                if heuristics.get("risk_verdict") == "PHISHING_RISK" or gsb_result.get("is_threat"):
                     is_malicious = True
-            scan_report["threat_findings"]["dom_heuristics"] = dom_results
+                    
+            scan_report["threat_findings"]["url_analysis"] = url_results
 
         if file_path and file_path.endswith(('.apk', '.exe', '.zip')):
             print("[Lapis 4] Menganalisis File ke VirusTotal...")
@@ -151,7 +165,13 @@ async def process_threat_pipeline(sender_id: str, platform: str, file_path: str 
             
             vt_result = check_file_hash_vt(sha256)
             if not vt_result.get("found"):
-                upload_and_scan_file_vt(file_path)
+                # File belum pernah di-scan, upload ke VT (H6 Fix)
+                print("    -> File baru, mengunggah ke VirusTotal...")
+                upload_result = upload_and_scan_file_vt(file_path)
+                scan_report["threat_findings"]["virustotal"] = upload_result
+                # Anggap mencurigakan jika baru pertama diupload (perlu dianalisa lebih lanjut)
+                if upload_result.get("status") == "SUCCESS":
+                    is_malicious = True
             else:
                 scan_report["threat_findings"]["virustotal"] = vt_result
                 if vt_result.get("positives", 0) > 0:
