@@ -34,6 +34,8 @@ class IngestPayload(BaseModel):
     platform: str
     file_path: Optional[str] = None
     urls: List[str] = []
+    original_sender: Optional[str] = None
+    original_message: Optional[str] = None
 
     @field_validator("platform")
     @classmethod
@@ -112,7 +114,14 @@ def send_alert_to_user(sender_id, platform, message):
     print(f"{message}")
     print(f"==================================================\n")
 
-async def process_threat_pipeline(sender_id: str, platform: str, file_path: str = None, text_urls: list = None):
+async def process_threat_pipeline(
+    sender_id: str, 
+    platform: str, 
+    file_path: str = None, 
+    text_urls: list = None,
+    original_sender: str = None,
+    original_message: str = None
+):
     try:
         print(f"\n[Pipeline Start] Memproses pesan dari {sender_id}")
         scan_id = f"STN-{str(uuid.uuid4())[:8].upper()}"
@@ -120,7 +129,11 @@ async def process_threat_pipeline(sender_id: str, platform: str, file_path: str 
             "scan_id": scan_id,
             "filename": os.path.basename(file_path) if file_path else "None",
             "risk_level": "SAFE",
-            "threat_findings": {}
+            "threat_findings": {},
+            "context": {
+                "sender": original_sender or "Unknown",
+                "message": original_message or "-"
+            }
         }
         
         extracted_urls = text_urls if text_urls else []
@@ -216,6 +229,8 @@ async def ingest_message(
         payload.sender_id,
         payload.platform,
         validated_file_path,
-        payload.urls
+        payload.urls,
+        payload.original_sender,
+        payload.original_message
     )
     return {"status": "ok"}

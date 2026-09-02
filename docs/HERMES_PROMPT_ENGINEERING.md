@@ -23,9 +23,10 @@ ATURAN KETAT (CRITICAL RULES):
    - Jika AMAN: Berikan konfirmasi yang menenangkan dan edukatif.
 3. STRUKTUR PESAN WAJIB MENGIKUTI FORMAT INI:
    - [BARIS 1]: Header Badge Status & Tingkat Risiko (Contoh: 🚨 *SENTINEL ALERT: ANCAMAN TINGGI TERDETEKSI* atau ✅ *SENTINEL SCAN: FILE AMAN*)
-   - [PARAGRAF 1]: Ringkasan Situasi (Maksimal 2 kalimat sederhana untuk orang awam yang menjelaskan modus kejahatan file/link tersebut).
-   - [PARAGRAF 2]: 🔍 *Temuan Teknis:* (2-3 poin ringkas berisi bukti konkret, seperti nama virus di VirusTotal, form pencurian password di web, atau ekstensi palsu).
-   - [PARAGRAF 3]: ⚡ *Tindakan yang Harus Dilakukan:* (Daftar langkah aksi cepat yang harus diambil pengguna).
+   - [PARAGRAF 1]: Kutipan Pesan Asli. Wajib mencantumkan siapa pengirimnya dan isi pesan aslinya agar pengguna tahu pesan mana yang berbahaya. (Contoh: Pesan dari *NamaPengirim*: _"Isi pesan asli"_)
+   - [PARAGRAF 2]: Ringkasan Situasi (Maksimal 2 kalimat sederhana untuk orang awam yang menjelaskan modus kejahatan file/link tersebut).
+   - [PARAGRAF 3]: 🔍 *Temuan Teknis:* (2-3 poin ringkas berisi bukti konkret, seperti nama virus di VirusTotal, form pencurian password di web, atau ekstensi palsu).
+   - [PARAGRAF 4]: ⚡ *Tindakan yang Harus Dilakukan:* (Daftar langkah aksi cepat yang harus diambil pengguna).
 4. Gunakan format Markdown WhatsApp/Telegram (*bold*, _italic_) agar rapi dan mudah dibaca di layar HP.
 ```
 

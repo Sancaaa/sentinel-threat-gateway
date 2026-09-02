@@ -80,11 +80,17 @@ def handle_message(message):
             print(f"Gagal download dari Tele: {e}")
 
     if urls or file_path:
+        sender_name = message.from_user.first_name
+        if message.from_user.username:
+            sender_name += f" (@{message.from_user.username})"
+            
         payload = {
             "sender_id": chat_id,
             "platform": "telegram",
             "urls": urls,
-            "file_path": file_path
+            "file_path": file_path,
+            "original_sender": sender_name,
+            "original_message": message.text or message.caption or ""
         }
         try:
             requests.post(SENTINEL_URL, json=payload, headers={"X-API-Key": WEBHOOK_API_KEY}, timeout=10)

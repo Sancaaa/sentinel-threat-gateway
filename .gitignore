@@ -75,3 +75,5 @@ temp_*
 auth_info_baileys/
 tele_active_users.json
 quarantine/
+
+# md

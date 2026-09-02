@@ -117,12 +117,21 @@ async function connectToWA() {
 
         if (urls.length > 0 || file_path) {
             try {
+                // Dapatkan JID pemilik nomor (Self Chat) agar alert tidak dikirim ke pengirim asli
+                const ownerJid = sock.user.id.split(':')[0] + "@s.whatsapp.net";
+                
+                // Ambil info pengirim asli
+                const originalNumber = sender_id.split('@')[0];
+                const senderName = msg.pushName ? `${msg.pushName} (${originalNumber})` : originalNumber;
+
                 // [C2 FIX] Sertakan API Key saat mengirim ke Sentinel Core
                 await axios.post(SENTINEL_API_URL, {
-                    sender_id: sender_id,
+                    sender_id: ownerJid, // Kirim alert ke Self Chat
                     platform: "whatsapp",
                     urls: urls,
-                    file_path: file_path
+                    file_path: file_path,
+                    original_sender: senderName,
+                    original_message: text
                 }, {
                     headers: {
                         'X-API-Key': CORE_API_KEY
