@@ -1,0 +1,70 @@
+import os
+import telebot
+import requests
+import re
+from dotenv import load_dotenv
+
+load_dotenv()
+TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+
+if not TOKEN:
+    print("Silakan isi TELEGRAM_BOT_TOKEN di .env")
+    exit(1)
+
+bot = telebot.TeleBot(TOKEN)
+SENTINEL_URL = "http://127.0.0.1:8000/webhook/ingest"
+
+# Database In-Memory sederhana untuk mencatat siapa yang sudah Opt-In
+active_users = set()
+
+@bot.message_handler(commands=['startSentinel'])
+def handle_start(message):
+    chat_id = str(message.chat.id)
+    active_users.add(chat_id)
+    bot.reply_to(message, "✅ **Perlindungan SENTINEL Diaktifkan.**\n\nSistem kini akan otomatis memantau dan menganalisis setiap tautan/file mencurigakan yang Anda kirimkan ke sini.\n\nKetik `/stopSentinel` kapan saja untuk mematikan perlindungan dan menghapus sesi Anda.", parse_mode="Markdown")
+
+@bot.message_handler(commands=['stopSentinel'])
+def handle_stop(message):
+    chat_id = str(message.chat.id)
+    if chat_id in active_users:
+        active_users.remove(chat_id)
+    bot.reply_to(message, "🔴 **Perlindungan SENTINEL Dimatikan.**\n\nSesi Anda telah dihapus. Kami tidak lagi memproses pesan Anda.\nKlik atau kirim `/startSentinel` untuk terhubung kembali.", parse_mode="Markdown")
+
+@bot.message_handler(content_types=['text', 'document'])
+def handle_message(message):
+    chat_id = str(message.chat.id)
+    
+    # Mencegah pemrosesan jika user belum /startSentinel
+    if chat_id not in active_users:
+        return
+
+    urls = []
+    file_path = None
+
+    if message.text:
+        urls = re.findall(r'https?://(?:[-\w.]|(?:%[\da-fA-F]{2}))+[/\w\-.~:?#[\]@!$&\'()*+,;=]*', message.text)
+        
+    if message.document:
+        try:
+            file_info = bot.get_file(message.document.file_id)
+            downloaded_file = bot.download_file(file_info.file_path)
+            file_path = os.path.abspath(f"temp_{message.document.file_name}")
+            with open(file_path, 'wb') as new_file:
+                new_file.write(downloaded_file)
+        except Exception as e:
+            print(f"Gagal download dari Tele: {e}")
+
+    if urls or file_path:
+        payload = {
+            "sender_id": chat_id,
+            "platform": "telegram",
+            "urls": urls,
+            "file_path": file_path
+        }
+        try:
+            requests.post(SENTINEL_URL, json=payload)
+        except Exception as e:
+            bot.send_message(chat_id, "Sistem keamanan sedang offline.")
+
+print("🚀 Telegram Gateway Berjalan! (Menunggu /startSentinel)")
+bot.infinity_polling()
