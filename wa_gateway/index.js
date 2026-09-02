@@ -13,6 +13,33 @@ const SENTINEL_API_URL = "http://127.0.0.1:8000/webhook/ingest";
 let sock;
 let isProtected = false; // Status perlindungan Sentinel
 
+// [C5 FIX] API Key untuk autentikasi endpoint send-message.
+// Harus sama dengan SENTINEL_WEBHOOK_API_KEY di .env agar hanya
+// pipeline core yang bisa mengirim pesan via gateway ini.
+const GATEWAY_API_KEY = process.env.SENTINEL_WEBHOOK_API_KEY || "";
+
+// [C2 FIX] API Key yang dikirim ke Sentinel Core saat forward pesan dari WA
+const CORE_API_KEY = process.env.SENTINEL_WEBHOOK_API_KEY || "";
+
+// [C5 FIX] Middleware autentikasi untuk endpoint API
+function authenticateApiKey(req, res, next) {
+    const apiKey = req.headers['x-api-key'];
+
+    if (!GATEWAY_API_KEY) {
+        return res.status(503).json({
+            error: "Server belum dikonfigurasi: SENTINEL_WEBHOOK_API_KEY belum diset."
+        });
+    }
+
+    if (!apiKey || apiKey !== GATEWAY_API_KEY) {
+        return res.status(403).json({
+            error: "API Key tidak valid atau tidak disertakan. Sertakan header X-API-Key."
+        });
+    }
+
+    next();
+}
+
 async function connectToWA() {
     const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
     
@@ -90,11 +117,16 @@ async function connectToWA() {
 
         if (urls.length > 0 || file_path) {
             try {
+                // [C2 FIX] Sertakan API Key saat mengirim ke Sentinel Core
                 await axios.post(SENTINEL_API_URL, {
                     sender_id: sender_id,
                     platform: "whatsapp",
                     urls: urls,
                     file_path: file_path
+                }, {
+                    headers: {
+                        'X-API-Key': CORE_API_KEY
+                    }
                 });
             } catch (err) {
                 console.error("Gagal konek Sentinel Core:", err.message);
@@ -103,9 +135,16 @@ async function connectToWA() {
     });
 }
 
-app.post('/api/send-message', async (req, res) => {
+// [C5 FIX] Endpoint send-message sekarang dilindungi oleh API Key authentication middleware
+app.post('/api/send-message', authenticateApiKey, async (req, res) => {
     const { number, message } = req.body;
     if (!sock || !isProtected) return res.status(500).send({ error: "Sistem belum aktif" });
+
+    // Validasi input
+    if (!number || !message) {
+        return res.status(400).json({ error: "Parameter 'number' dan 'message' wajib diisi." });
+    }
+
     try {
         await sock.sendMessage(number, { text: message });
         res.send({ status: "success" });
@@ -115,6 +154,9 @@ app.post('/api/send-message', async (req, res) => {
 });
 
 app.listen(3000, () => {
+    if (!GATEWAY_API_KEY) {
+        console.warn("⚠️  PERINGATAN: SENTINEL_WEBHOOK_API_KEY belum diset! Endpoint /api/send-message akan menolak semua request.");
+    }
     console.log("Menjalankan WhatsApp Gateway...");
     connectToWA();
 });

@@ -6,10 +6,14 @@ from dotenv import load_dotenv
 
 load_dotenv()
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+WEBHOOK_API_KEY = os.getenv("SENTINEL_WEBHOOK_API_KEY", "")
 
 if not TOKEN:
     print("Silakan isi TELEGRAM_BOT_TOKEN di .env")
     exit(1)
+
+if not WEBHOOK_API_KEY:
+    print("⚠️  PERINGATAN: SENTINEL_WEBHOOK_API_KEY belum diset! Request ke Sentinel Core akan ditolak.")
 
 bot = telebot.TeleBot(TOKEN)
 SENTINEL_URL = "http://127.0.0.1:8000/webhook/ingest"
@@ -62,7 +66,7 @@ def handle_message(message):
             "file_path": file_path
         }
         try:
-            requests.post(SENTINEL_URL, json=payload)
+            requests.post(SENTINEL_URL, json=payload, headers={"X-API-Key": WEBHOOK_API_KEY}, timeout=10)
         except Exception as e:
             bot.send_message(chat_id, "Sistem keamanan sedang offline.")
 

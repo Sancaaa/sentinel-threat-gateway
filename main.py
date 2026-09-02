@@ -5,7 +5,10 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import asyncio
-from fastapi import FastAPI, BackgroundTasks, Request
+from fastapi import FastAPI, BackgroundTasks, Request, HTTPException, Header
+from typing import Optional
+from pydantic import BaseModel, field_validator
+from typing import List
 
 from scripts.pdf_link_extractor import extract_links_from_pdf
 from scripts.vt_client import check_file_hash_vt, upload_and_scan_file_vt
@@ -13,6 +16,71 @@ from scripts.dom_phishing_detector import analyze_url_heuristics
 from scripts.ai_hermes import generate_hermes_alert
 
 app = FastAPI(title="SENTINEL Core Pipeline")
+
+# [C2 FIX] Webhook API Key — diambil dari environment variable.
+# Harus diset di .env, akan menolak semua request jika tidak diset.
+WEBHOOK_API_KEY = os.getenv("SENTINEL_WEBHOOK_API_KEY", "")
+
+# [C3 FIX] Direktori karantina yang diizinkan untuk file_path.
+# Semua file_path yang masuk via webhook HARUS berada di dalam direktori ini.
+QUARANTINE_DIR = os.path.abspath(os.getenv("SENTINEL_QUARANTINE_DIR", "./quarantine"))
+
+
+# ---------- Pydantic Model untuk Validasi Input (bonus: M7 partial fix) ----------
+
+class IngestPayload(BaseModel):
+    sender_id: str
+    platform: str
+    file_path: Optional[str] = None
+    urls: List[str] = []
+
+    @field_validator("platform")
+    @classmethod
+    def platform_must_be_valid(cls, v):
+        allowed = {"telegram", "whatsapp"}
+        if v.lower() not in allowed:
+            raise ValueError(f"Platform harus salah satu dari: {', '.join(allowed)}")
+        return v.lower()
+
+
+# ---------- Helper Functions ----------
+
+def verify_api_key(api_key: Optional[str]):
+    """[C2 FIX] Verifikasi API Key pada setiap request webhook."""
+    if not WEBHOOK_API_KEY:
+        # Jika SENTINEL_WEBHOOK_API_KEY belum diset, tolak semua request
+        # untuk memaksa operator mengkonfigurasinya.
+        raise HTTPException(
+            status_code=503,
+            detail="Server belum dikonfigurasi: SENTINEL_WEBHOOK_API_KEY belum diset di .env"
+        )
+    if not api_key or api_key != WEBHOOK_API_KEY:
+        raise HTTPException(status_code=403, detail="API Key tidak valid atau tidak disertakan.")
+
+
+def validate_file_path(file_path: str) -> str:
+    """[C3 FIX] Validasi bahwa file_path berada di dalam QUARANTINE_DIR.
+    Mencegah SSRF / arbitrary file read via path traversal."""
+    if not file_path:
+        return None
+
+    real_path = os.path.realpath(file_path)
+    quarantine_real = os.path.realpath(QUARANTINE_DIR)
+
+    if not real_path.startswith(quarantine_real + os.sep) and real_path != quarantine_real:
+        raise HTTPException(
+            status_code=400,
+            detail=f"file_path ditolak: path harus berada di dalam direktori karantina ({QUARANTINE_DIR})"
+        )
+
+    if not os.path.isfile(real_path):
+        raise HTTPException(
+            status_code=404,
+            detail=f"File tidak ditemukan: {os.path.basename(file_path)}"
+        )
+
+    return real_path
+
 
 def send_alert_to_user(sender_id, platform, message):
     print(f"\n==================================================")
@@ -23,14 +91,20 @@ def send_alert_to_user(sender_id, platform, message):
         if bot_token:
             url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
             try:
-                requests.post(url, json={"chat_id": sender_id, "text": message, "parse_mode": "Markdown"})
+                requests.post(url, json={"chat_id": sender_id, "text": message, "parse_mode": "Markdown"}, timeout=10)
             except Exception as e:
                 print(f"Gagal kirim Telegram: {e}")
                 
     elif platform.lower() == "whatsapp":
         wa_url = os.getenv("WA_GATEWAY_URL", "http://127.0.0.1:3000/api/send-message")
         try:
-            requests.post(wa_url, json={"number": sender_id, "message": message})
+            # [C5 COMPAT] Sertakan API Key karena WA Gateway sekarang memerlukan autentikasi
+            requests.post(
+                wa_url,
+                json={"number": sender_id, "message": message},
+                headers={"X-API-Key": WEBHOOK_API_KEY},
+                timeout=10
+            )
         except Exception as e:
             print(f"Gagal kirim WA: {e}")
 
@@ -93,13 +167,35 @@ async def process_threat_pipeline(sender_id: str, platform: str, file_path: str 
     except Exception as e:
         print(f"[ERROR] {str(e)}")
 
-@app.post("/webhook/ingest")
-async def ingest_message(request: Request, background_tasks: BackgroundTasks):
-    payload = await request.json()
-    sender_id = payload.get("sender_id")
-    platform = payload.get("platform")
-    file_path = payload.get("file_path")
-    extracted_urls = payload.get("urls", [])
 
-    background_tasks.add_task(process_threat_pipeline, sender_id, platform, file_path, extracted_urls)
+# ---------- API Endpoints ----------
+
+@app.post("/webhook/ingest")
+async def ingest_message(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    x_api_key: Optional[str] = Header(None, alias="X-API-Key")
+):
+    # [C2 FIX] Verifikasi API Key sebelum memproses request
+    verify_api_key(x_api_key)
+
+    # Parse dan validasi payload dengan Pydantic
+    try:
+        body = await request.json()
+        payload = IngestPayload(**body)
+    except Exception as e:
+        raise HTTPException(status_code=422, detail=f"Payload tidak valid: {str(e)}")
+
+    # [C3 FIX] Validasi file_path berada di dalam quarantine directory
+    validated_file_path = None
+    if payload.file_path:
+        validated_file_path = validate_file_path(payload.file_path)
+
+    background_tasks.add_task(
+        process_threat_pipeline,
+        payload.sender_id,
+        payload.platform,
+        validated_file_path,
+        payload.urls
+    )
     return {"status": "ok"}
