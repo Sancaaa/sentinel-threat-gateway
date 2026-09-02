@@ -137,8 +137,9 @@ async function connectToWA() {
         if (urls.length > 0 || file_path) {
             try {
                 // Ambil info pengirim asli dan Grup (jika ada)
-                const originalNumber = sender_id.split('@')[0];
-                let senderName = msg.pushName ? `${msg.pushName} (${originalNumber})` : originalNumber;
+                const actualSenderJid = msg.key.participant || sender_id;
+                const originalNumber = actualSenderJid.split('@')[0].split(':')[0];
+                let senderName = msg.pushName ? `${msg.pushName} (+${originalNumber})` : `+${originalNumber}`;
                 
                 let groupName = "Private Chat";
                 if (sender_id.endsWith('@g.us')) {
