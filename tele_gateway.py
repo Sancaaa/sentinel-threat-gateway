@@ -90,7 +90,8 @@ def handle_message(message):
             "urls": urls,
             "file_path": file_path,
             "original_sender": sender_name,
-            "original_message": message.text or message.caption or ""
+            "original_message": message.text or message.caption or "",
+            "msg_id": str(message.message_id)
         }
         try:
             requests.post(SENTINEL_URL, json=payload, headers={"X-API-Key": WEBHOOK_API_KEY}, timeout=10)

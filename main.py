@@ -36,6 +36,7 @@ class IngestPayload(BaseModel):
     urls: List[str] = []
     original_sender: Optional[str] = None
     original_message: Optional[str] = None
+    msg_id: Optional[str] = None
 
     @field_validator("platform")
     @classmethod
@@ -85,34 +86,30 @@ def validate_file_path(file_path: str) -> str:
     return real_path
 
 
-def send_alert_to_user(sender_id, platform, message):
-    print(f"\n==================================================")
-    print(f"MENGIRIM PESAN BALASAN KE {platform.upper()} ({sender_id})")
-    
+def send_alert_to_user(sender_id: str, platform: str, message: str, msg_id: str = None):
+    """
+    Fungsi untuk mem-push notifikasi kembali ke pengguna.
+    """
     if platform.lower() == "telegram":
-        bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
-        if bot_token:
-            url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-            try:
-                requests.post(url, json={"chat_id": sender_id, "text": message, "parse_mode": "Markdown"}, timeout=10)
-            except Exception as e:
-                print(f"Gagal kirim Telegram: {e}")
-                
-    elif platform.lower() == "whatsapp":
-        wa_url = os.getenv("WA_GATEWAY_URL", "http://127.0.0.1:3000/api/send-message")
+        url = f"https://api.telegram.org/bot{os.getenv('TELEGRAM_BOT_TOKEN')}/sendMessage"
+        payload = {"chat_id": sender_id, "text": message, "parse_mode": "Markdown"}
+        if msg_id:
+            payload["reply_to_message_id"] = msg_id
         try:
-            # [C5 COMPAT] Sertakan API Key karena WA Gateway sekarang memerlukan autentikasi
-            requests.post(
-                wa_url,
-                json={"number": sender_id, "message": message},
-                headers={"X-API-Key": WEBHOOK_API_KEY},
-                timeout=10
-            )
+            requests.post(url, json=payload, timeout=10)
         except Exception as e:
-            print(f"Gagal kirim WA: {e}")
-
-    print(f"{message}")
-    print(f"==================================================\n")
+            print(f"Gagal mengirim alert ke Telegram: {e}")
+            
+    elif platform.lower() == "whatsapp":
+        wa_url = "http://127.0.0.1:3000/api/send-message"
+        payload = {"number": sender_id, "message": message}
+        if msg_id:
+            payload["quote_id"] = msg_id
+        try:
+            # [C2 FIX] Gunakan header X-API-Key untuk autentikasi ke WA Gateway
+            requests.post(wa_url, json=payload, headers={"X-API-Key": WEBHOOK_API_KEY}, timeout=10)
+        except Exception as e:
+            print(f"Gagal mengirim alert ke WA Gateway: {e}")
 
 async def process_threat_pipeline(
     sender_id: str, 
@@ -120,7 +117,8 @@ async def process_threat_pipeline(
     file_path: str = None, 
     text_urls: list = None,
     original_sender: str = None,
-    original_message: str = None
+    original_message: str = None,
+    msg_id: str = None
 ):
     try:
         print(f"\n[Pipeline Start] Memproses pesan dari {sender_id}")
@@ -195,10 +193,10 @@ async def process_threat_pipeline(
 
         print("[Lapis 5] Memanggil DeepSeek AI (Hermes)...")
         ai_warning = generate_hermes_alert(scan_report)
-        send_alert_to_user(sender_id, platform, ai_warning)
+        send_alert_to_user(sender_id, platform, ai_warning, msg_id)
 
     except Exception as e:
-        print(f"[ERROR] {str(e)}")
+        print(f"[Pipeline Error] {e}")
 
 
 # ---------- API Endpoints ----------
@@ -231,6 +229,7 @@ async def ingest_message(
         validated_file_path,
         payload.urls,
         payload.original_sender,
-        payload.original_message
+        payload.original_message,
+        payload.msg_id
     )
     return {"status": "ok"}

@@ -107,39 +107,53 @@ async function connectToWA() {
             return;
         }
 
-        // Jika chat ini belum diaktifkan layanannya, atau pesan dari bot sendiri (loop), abaikan
-        if (!activeUsers.includes(sender_id) || msg.key.fromMe) return;
+        // Jangan menscan pesan bot itu sendiri
+        if (msg.key.fromMe) return;
 
         // ==========================================
-        // THREAT DETECTION ENGINE
+        // THREAT DETECTION ENGINE (Silent Monitoring)
         // ==========================================
+        
         let urls = text.match(/https?:\/\/[^\s<>"]+|www\.[^\s<>"]+/g) || [];
         let file_path = null;
 
-        const docMsg = msg.message.documentMessage;
-        if (docMsg) {
+        if (msg.message.documentMessage || msg.message.documentWithCaptionMessage) {
+            let docMsg = msg.message.documentMessage || msg.message.documentWithCaptionMessage.message.documentMessage;
             try {
-                const buffer = await downloadMediaMessage(msg, 'buffer', { }, { logger: pino({ level: 'silent' }) });
-                const fileName = docMsg.fileName || "wa_document.tmp";
-                file_path = path.join(__dirname, '..', 'temp_' + fileName);
+                const stream = await downloadContentFromMessage(docMsg, 'document');
+                let buffer = Buffer.from([]);
+                for await (const chunk of stream) {
+                    buffer = Buffer.concat([buffer, chunk]);
+                }
+                const fileName = docMsg.fileName || `temp_${Date.now()}.bin`;
+                file_path = path.join(__dirname, '..', fileName);
                 fs.writeFileSync(file_path, buffer);
+                console.log(`[WA Gateway] File terunduh: ${fileName}`);
             } catch (err) {
-                console.error("Gagal download WA:", err.message);
+                console.error("Gagal mendownload file:", err.message);
             }
         }
 
         if (urls.length > 0 || file_path) {
             try {
-                // Dapatkan JID pemilik nomor (Self Chat) agar alert tidak dikirim ke pengirim asli
-                const ownerJid = sock.user.id.split(':')[0] + "@s.whatsapp.net";
-                
-                // Ambil info pengirim asli
+                // Ambil info pengirim asli dan Grup (jika ada)
                 const originalNumber = sender_id.split('@')[0];
-                const senderName = msg.pushName ? `${msg.pushName} (${originalNumber})` : originalNumber;
+                let senderName = msg.pushName ? `${msg.pushName} (${originalNumber})` : originalNumber;
+                
+                let groupName = "Private Chat";
+                if (sender_id.endsWith('@g.us')) {
+                    try {
+                        const groupMeta = await sock.groupMetadata(sender_id);
+                        groupName = groupMeta.subject;
+                        senderName = `${senderName} di Grup '${groupName}'`;
+                    } catch (e) {
+                        senderName = `${senderName} di Grup Tidak Diketahui`;
+                    }
+                }
 
-                // [C2 FIX] Sertakan API Key saat mengirim ke Sentinel Core
+                // Kirim ke Sentinel Core (Tidak peduli sender_id-nya apa, karena nanti dibroadcast ke Admin)
                 await axios.post(SENTINEL_API_URL, {
-                    sender_id: ownerJid, // Kirim alert ke Self Chat
+                    sender_id: sender_id, // Sentinel Core memerlukan parameter ini, tapi respon akan di-broadcast
                     platform: "whatsapp",
                     urls: urls,
                     file_path: file_path,
@@ -159,18 +173,26 @@ async function connectToWA() {
 
 // [C5 FIX] Endpoint send-message sekarang dilindungi oleh API Key authentication middleware
 app.post('/api/send-message', authenticateApiKey, async (req, res) => {
-    const { number, message } = req.body;
+    const { message } = req.body;
     if (!sock) return res.status(500).send({ error: "Sistem belum siap" });
 
-    // Validasi input
-    if (!number || !message) {
-        return res.status(400).json({ error: "Parameter 'number' dan 'message' wajib diisi." });
+    if (!message) {
+        return res.status(400).send({ error: "Parameter 'message' wajib diisi" });
     }
 
     try {
-        await sock.sendMessage(number, { text: message });
-        res.send({ status: "success" });
+        if (activeUsers.length === 0) {
+            console.log("[Gateway] Tidak ada Admin yang terdaftar untuk menerima alert.");
+            return res.send({ status: "skipped", reason: "No active users" });
+        }
+
+        // Broadcast alert ke semua Admin yang sudah /startSentinel
+        for (const adminJid of activeUsers) {
+            await sock.sendMessage(adminJid, { text: message });
+        }
+        res.send({ status: "success", broadcasted_to: activeUsers.length });
     } catch (err) {
+        console.error("Gagal mengirim pesan via API:", err);
         res.status(500).send({ error: err.message });
     }
 });
