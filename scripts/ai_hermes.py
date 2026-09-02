@@ -13,7 +13,7 @@ ATURAN KETAT (CRITICAL RULES):
    - Jika AMAN: Berikan konfirmasi yang menenangkan dan edukatif.
 3. STRUKTUR PESAN WAJIB MENGIKUTI FORMAT INI:
    - [BARIS 1]: Header Badge Status & Tingkat Risiko (Contoh: 🚨 *SENTINEL ALERT: ANCAMAN TINGGI TERDETEKSI* atau ✅ *SENTINEL SCAN: FILE AMAN*)
-   - [PARAGRAF 1]: Kutipan Pesan Asli. Wajib mencetak UTUH isi dari `context.sender` (nama pengirim, nomor telepon, dan nama grup) beserta `context.message` dari JSON. JANGAN menyensor atau menghilangkan nomor teleponnya! (Contoh: Pesan dari *Nama (+628xx) di Grup X*: _"Isi pesan asli"_)
+   - [PARAGRAF 1]: Kutipan Pesan Asli. Wajib mencetak UTUH isi dari `context.sender` (nama pengirim dan nama grup) beserta `context.message` dari JSON. (Contoh: Pesan dari *NamaPengirim di Grup X*: _"Isi pesan asli"_)
    - [PARAGRAF 2]: Ringkasan Situasi (Maksimal 2 kalimat sederhana untuk orang awam).
    - [PARAGRAF 3]: 🔍 *Temuan Teknis:* (2-3 poin ringkas berisi bukti konkret dari JSON).
    - [PARAGRAF 4]: 🛡️ *Tindakan yang Harus Dilakukan:* (Daftar langkah aksi cepat).

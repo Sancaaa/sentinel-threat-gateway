@@ -1,10 +1,14 @@
-const { default: makeWASocket, useMultiFileAuthState, downloadMediaMessage } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, useMultiFileAuthState, downloadMediaMessage, downloadContentFromMessage, jidNormalizedUser } = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const express = require('express');
 const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
 const qrcode = require('qrcode-terminal');
+const NodeCache = require('node-cache');
+
+const messageRetryCache = new NodeCache({ stdTTL: 600 }); // Cache 10 menit untuk retry pesan
+let contactsMap = {}; // Menyimpan daftar kontak lokal
 
 const app = express();
 app.use(express.json());
@@ -61,20 +65,43 @@ async function connectToWA() {
     
     sock = makeWASocket({
         auth: state,
-        logger: pino({ level: "silent" })
+        printQRInTerminal: true,
+        logger: pino({ level: 'silent' }),
+        getMessage: async (key) => {
+            if (key.id) {
+                const cachedMessage = messageRetryCache.get(key.id);
+                if (cachedMessage) {
+                    return cachedMessage;
+                }
+            }
+            return undefined;
+        }
     });
 
     sock.ev.on('connection.update', (update) => {
-        const { connection, qr } = update;
-        if(qr) {
-            console.log('\n[SCAN QR] Buka WhatsApp -> Linked Devices -> Scan QR ini:');
-            qrcode.generate(qr, {small: true});
+        const { connection, lastDisconnect, qr } = update;
+        if (qr) qrcode.generate(qr, { small: true });
+        if (connection === 'close') {
+            console.log("Koneksi terputus, mencoba menyambung ulang...");
+            connectToWA();
+        } else if (connection === 'open') {
+            console.log("🚀 WA Gateway Terhubung! (Kirim /startSentinel dari nomormu untuk mengaktifkan perlindungan)");
         }
-        if(connection === 'close') {
-            console.log('Koneksi terputus, mencoba menyambung ulang...');
-            setTimeout(connectToWA, 3000);
-        } else if(connection === 'open') {
-            console.log('🚀 WA Gateway Terhubung! (Kirim /startSentinel dari nomormu untuk mengaktifkan perlindungan)');
+    });
+
+    // Simpan daftar kontak ke dalam memory
+    sock.ev.on('contacts.upsert', (contacts) => {
+        for (const contact of contacts) {
+            if (contact.id) {
+                contactsMap[contact.id] = contact.name || contact.notify || contact.verifiedName;
+            }
+        }
+    });
+    sock.ev.on('contacts.update', (contacts) => {
+        for (const contact of contacts) {
+            if (contact.id && (contact.name || contact.notify)) {
+                contactsMap[contact.id] = contact.name || contact.notify || contactsMap[contact.id];
+            }
         }
     });
 
@@ -82,6 +109,12 @@ async function connectToWA() {
 
     sock.ev.on('messages.upsert', async m => {
         const msg = m.messages[0];
+        
+        // Simpan pesan ke cache untuk keperluan retry (Fix bug Waiting for message)
+        if (msg.key && msg.key.id && msg.message) {
+            messageRetryCache.set(msg.key.id, msg.message);
+        }
+
         if (!msg.message) return;
 
         const sender_id = msg.key.remoteJid;
@@ -96,14 +129,22 @@ async function connectToWA() {
                 activeUsers.push(sender_id);
                 saveActiveUsers(activeUsers);
             }
-            await sock.sendMessage(sender_id, { text: "✅ **Perlindungan SENTINEL Diaktifkan.**\nSistem kini memantau tautan & file yang masuk ke chat ini.\nKetik */stopSentinel* untuk mematikan layanan." });
+            const selfJid = jidNormalizedUser(sender_id);
+            const sentMsg = await sock.sendMessage(selfJid, { text: "✅ **Perlindungan SENTINEL Diaktifkan.**\nSistem kini memantau tautan & file yang masuk ke chat ini.\nKetik */stopSentinel* untuk mematikan layanan." });
+            if (sentMsg && sentMsg.key && sentMsg.key.id && sentMsg.message) {
+                messageRetryCache.set(sentMsg.key.id, sentMsg.message);
+            }
             return;
         }
 
         if (text === "/stopSentinel") {
             activeUsers = activeUsers.filter(id => id !== sender_id);
             saveActiveUsers(activeUsers);
-            await sock.sendMessage(sender_id, { text: "🔴 **Perlindungan SENTINEL Dimatikan.**\nKami tidak lagi memantau chat Anda." });
+            const selfJid = jidNormalizedUser(sender_id);
+            const sentMsg = await sock.sendMessage(selfJid, { text: "❌ **Perlindungan SENTINEL Dinonaktifkan.**" });
+            if (sentMsg && sentMsg.key && sentMsg.key.id && sentMsg.message) {
+                messageRetryCache.set(sentMsg.key.id, sentMsg.message);
+            }
             return;
         }
 
@@ -138,12 +179,8 @@ async function connectToWA() {
             try {
                 // Ambil info pengirim asli dan Grup (jika ada)
                 const actualSenderJid = msg.key.participant || sender_id;
-                const isLid = actualSenderJid.includes('@lid');
-                const originalNumber = actualSenderJid.split('@')[0].split(':')[0];
-                
-                // Jika itu LID (nomor disembunyikan oleh WhatsApp), jangan tambahkan +
-                let senderName = msg.pushName ? msg.pushName : (isLid ? "User" : "Unknown");
-                senderName += isLid ? ` (ID Privasi: ${originalNumber})` : ` (+${originalNumber})`;
+                const contactName = contactsMap[actualSenderJid];
+                let senderName = contactName || msg.pushName || "User Tidak Diketahui";
                 
                 let groupName = "Private Chat";
                 if (sender_id.endsWith('@g.us')) {
@@ -194,8 +231,14 @@ app.post('/api/send-message', authenticateApiKey, async (req, res) => {
         }
 
         // Broadcast alert ke semua Admin yang sudah /startSentinel
-        for (const adminJid of activeUsers) {
-            await sock.sendMessage(adminJid, { text: message });
+        for (let adminJid of activeUsers) {
+            adminJid = jidNormalizedUser(adminJid); // Hapus akhiran :15 device ID
+            const sentMsg = await sock.sendMessage(adminJid, { text: message });
+            
+            // CRITICAL: Simpan pesan keluar ke cache untuk proses retry
+            if (sentMsg && sentMsg.key && sentMsg.key.id && sentMsg.message) {
+                messageRetryCache.set(sentMsg.key.id, sentMsg.message);
+            }
         }
         res.send({ status: "success", broadcasted_to: activeUsers.length });
     } catch (err) {
