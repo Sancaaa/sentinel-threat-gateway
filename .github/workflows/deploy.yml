@@ -1,0 +1,36 @@
+name: Deploy Sentinel to VPS
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          port: ${{ secrets.VPS_PORT }}
+          script: |
+            cd /path/to/sentinel-threat-gateway
+
+            git pull origin main
+
+            cd wa_gateway
+            npm install
+            cd ..
+
+            source venv/bin/activate
+            pip install -r requirements.txt
+
+
+            pm2 restart sentinel-wa-bot
+            pm2 restart sentinel-core
+            pm2 restart sentinel-tele
+
+            pm2 save
