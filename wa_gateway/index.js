@@ -191,15 +191,25 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
         }
         
         if (connection === 'close') {
-            // Jangan reconnect otomatis jika belum terdaftar (mencegah loop tak terhingga jika pairing gagal)
-            if (!isGateway && !sock.authState.creds.registered) {
-                console.log(`[${phoneNumber}] Koneksi ditutup sebelum pairing selesai. Reconnect dibatalkan.`);
+            const statusCode = update.lastDisconnect?.error?.output?.statusCode;
+            const isLoggedOut = statusCode === 401; // 401 adalah LoggedOut
+
+            if (isLoggedOut) {
+                console.log(`[${phoneNumber}] Sesi LoggedOut (401). Menghapus kredensial.`);
                 sock.ev.removeAllListeners('creds.update');
                 delete sessions[phoneNumber];
                 setTimeout(() => {
                     const cleanupPath = path.join(__dirname, folderName);
                     if (fs.existsSync(cleanupPath)) fs.rmSync(cleanupPath, { recursive: true, force: true });
                 }, 2000);
+                return;
+            }
+
+            // Jika ini client yang SEDANG PROSES PAIRING (belum teregistrasi)
+            if (!isGateway && !sock.authState.creds.registered) {
+                console.log(`[${phoneNumber}] Koneksi terputus saat proses pairing (Status: ${statusCode}). Menyambung ulang agar sesi pairing tetap hidup...`);
+                // Reconnect diizinkan. Jika user tidak input kode, pairingTimeout (3 menit) yang akan menghapusnya.
+                setTimeout(() => createSession(phoneNumber, isGateway), 5000);
                 return;
             }
 
