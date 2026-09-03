@@ -67,6 +67,8 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null) {
 
     sessions[phoneNumber] = { sock, contactsMap, messageRetryCache };
 
+    let pairingTimeout = null;
+
     // Request Pairing Code untuk Client Baru
     if (!isGateway && !sock.authState.creds.registered) {
         setTimeout(async () => {
@@ -79,9 +81,26 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null) {
                 if (sessions['gateway'] && replyJid) {
                     const gatewaySock = sessions['gateway'].sock;
                     await gatewaySock.sendMessage(replyJid, { 
-                        text: `🔄 *KODE TAUTAN SENTINEL ANDA*\n\nSilakan buka aplikasi WhatsApp Anda, pilih *Perangkat Tertaut* -> *Tautkan dengan Nomor Telepon*, lalu masukkan kode berikut:\n\n*${formattedCode}*` 
+                        text: `🔄 *KODE TAUTAN SENTINEL ANDA*\n\nSilakan buka aplikasi WhatsApp Anda, pilih *Perangkat Tertaut* -> *Tautkan dengan Nomor Telepon*, lalu masukkan kode berikut:\n\n*${formattedCode}*\n\n_(Kode ini akan hangus dalam 3 menit)_` 
                     });
                 }
+
+                // Auto-cleanup jika user tidak memasukkan kode dalam 3 menit
+                pairingTimeout = setTimeout(async () => {
+                    if (sessions[phoneNumber] && !sessions[phoneNumber].sock.authState.creds.registered) {
+                        console.log(`[${phoneNumber}] Waktu pairing habis. Sesi dibatalkan.`);
+                        try { sessions[phoneNumber].sock.ws.close(); } catch(e){}
+                        delete sessions[phoneNumber];
+                        
+                        const folderPath = path.join(__dirname, folderName);
+                        if (fs.existsSync(folderPath)) fs.rmSync(folderPath, { recursive: true, force: true });
+                        
+                        if (sessions['gateway'] && replyJid) {
+                            await sessions['gateway'].sock.sendMessage(replyJid, { text: "⏳ *Waktu Habis*\n\nAnda tidak memasukkan kode tautan dalam waktu 3 menit. Sesi dibatalkan untuk menghemat memori server. Ketik /startSentinel jika ingin mencoba lagi." });
+                        }
+                    }
+                }, 180000);
+
             } catch (err) {
                 console.error(`Gagal request pairing code untuk ${phoneNumber}:`, err);
                 if (sessions['gateway'] && replyJid) {
@@ -99,10 +118,21 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null) {
         }
         
         if (connection === 'close') {
+            // Jangan reconnect otomatis jika belum terdaftar (mencegah loop tak terhingga jika pairing gagal)
+            if (!isGateway && !sock.authState.creds.registered) {
+                console.log(`[${phoneNumber}] Koneksi ditutup sebelum pairing selesai. Reconnect dibatalkan.`);
+                delete sessions[phoneNumber];
+                const folderPath = path.join(__dirname, folderName);
+                if (fs.existsSync(folderPath)) fs.rmSync(folderPath, { recursive: true, force: true });
+                return;
+            }
+
             console.log(`[${phoneNumber}] Koneksi terputus, menyambung ulang...`);
             setTimeout(() => createSession(phoneNumber, isGateway), 5000);
         } else if (connection === 'open') {
             console.log(`[${phoneNumber}] 🚀 Terhubung ke WhatsApp!`);
+            if (pairingTimeout) clearTimeout(pairingTimeout);
+            
             if (!isGateway && !activeUsers.includes(phoneNumber)) {
                 activeUsers.push(phoneNumber);
                 saveActiveUsers(activeUsers);
@@ -162,8 +192,12 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null) {
                 return;
             }
 
-            if (activeUsers.includes(clientNumber) && sessions[clientNumber]) {
-                await sock.sendMessage(sender_id, { text: "⚠️ Nomor Anda sudah terdaftar dan layanan sedang aktif." });
+            if (sessions[clientNumber]) {
+                if (activeUsers.includes(clientNumber)) {
+                    await sock.sendMessage(sender_id, { text: "⚠️ Nomor Anda sudah terdaftar dan layanan sedang aktif." });
+                } else {
+                    await sock.sendMessage(sender_id, { text: "⚠️ Nomor Anda sedang dalam proses pairing. Silakan masukkan kode yang diberikan sebelumnya, atau tunggu 3 menit hingga sesi kadaluarsa sebelum mencoba lagi." });
+                }
                 return;
             }
 
