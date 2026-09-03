@@ -42,7 +42,7 @@ function extractUrls(text) {
     return text.match(/https?:\/\/[^\s<>"]+|www\.[^\s<>"]+/g) || [];
 }
 
-async function createSession(phoneNumber, isGateway = false) {
+async function createSession(phoneNumber, isGateway = false, replyJid = null) {
     const folderName = isGateway ? 'auth_info_baileys' : `auth_info_baileys_${phoneNumber}`;
     const { state, saveCreds } = await useMultiFileAuthState(path.join(__dirname, folderName));
     const { version } = await fetchLatestBaileysVersion();
@@ -76,15 +76,17 @@ async function createSession(phoneNumber, isGateway = false) {
                 console.log(`[Pairing Code] untuk ${phoneNumber}: ${formattedCode}`);
                 
                 // Kirim kode ini ke nomor client via Gateway
-                if (sessions['gateway']) {
+                if (sessions['gateway'] && replyJid) {
                     const gatewaySock = sessions['gateway'].sock;
-                    const clientJid = `${phoneNumber}@s.whatsapp.net`;
-                    await gatewaySock.sendMessage(clientJid, { 
+                    await gatewaySock.sendMessage(replyJid, { 
                         text: `🔄 *KODE TAUTAN SENTINEL ANDA*\n\nSilakan buka aplikasi WhatsApp Anda, pilih *Perangkat Tertaut* -> *Tautkan dengan Nomor Telepon*, lalu masukkan kode berikut:\n\n*${formattedCode}*` 
                     });
                 }
             } catch (err) {
                 console.error(`Gagal request pairing code untuk ${phoneNumber}:`, err);
+                if (sessions['gateway'] && replyJid) {
+                    await sessions['gateway'].sock.sendMessage(replyJid, { text: `❌ Gagal membuat kode tautan untuk ${phoneNumber}. Pastikan format nomor benar (awali dengan 62).` });
+                }
             }
         }, 3000); // Delay sedikit agar socket siap
     }
@@ -145,23 +147,47 @@ async function createSession(phoneNumber, isGateway = false) {
         let text = msg.message.conversation || msg.message.extendedTextMessage?.text || "";
 
         // COMMAND HANDLING (HANYA GATEWAY)
-        if (isGateway && text.trim() === "/startSentinel") {
-            const clientNumber = sender_id.split('@')[0].split(':')[0];
+        if (isGateway && text.trim().startsWith("/startSentinel")) {
+            const args = text.trim().split(/\s+/);
+            const explicitNumber = args[1];
             
+            let clientNumber = explicitNumber;
+            if (!clientNumber) {
+                clientNumber = sender_id.split('@')[0].split(':')[0];
+            }
+            clientNumber = clientNumber.replace(/\D/g, '');
+
+            if (sender_id.includes('@lid') && !explicitNumber) {
+                await sock.sendMessage(sender_id, { text: "⚠️ Akun Anda memicu fitur Privasi WhatsApp (LID).\nHarap ulangi dengan mengetik nomor Anda secara eksplisit.\n\nContoh: */startSentinel 628123456789*" });
+                return;
+            }
+
             if (activeUsers.includes(clientNumber) && sessions[clientNumber]) {
                 await sock.sendMessage(sender_id, { text: "⚠️ Nomor Anda sudah terdaftar dan layanan sedang aktif." });
                 return;
             }
 
-            await sock.sendMessage(sender_id, { text: "⏳ *Membuat Sesi Sentinel...*\n\nMohon tunggu beberapa detik, kami sedang membuat kode tautan (Pairing Code) 8-digit untuk nomor Anda." });
+            await sock.sendMessage(sender_id, { text: `⏳ *Membuat Sesi Sentinel...*\n\nMohon tunggu beberapa detik, kami sedang membuat kode tautan (Pairing Code) 8-digit untuk nomor ${clientNumber}.` });
             
             // Spawn new session
-            createSession(clientNumber, false);
+            createSession(clientNumber, false, sender_id);
             return;
         }
 
-        if (isGateway && text.trim() === "/stopSentinel") {
-            const clientNumber = sender_id.split('@')[0].split(':')[0];
+        if (isGateway && text.trim().startsWith("/stopSentinel")) {
+            const args = text.trim().split(/\s+/);
+            const explicitNumber = args[1];
+            
+            let clientNumber = explicitNumber;
+            if (!clientNumber) {
+                clientNumber = sender_id.split('@')[0].split(':')[0];
+            }
+            clientNumber = clientNumber.replace(/\D/g, '');
+
+            if (sender_id.includes('@lid') && !explicitNumber) {
+                await sock.sendMessage(sender_id, { text: "⚠️ Akun Anda memicu fitur Privasi WhatsApp (LID).\nHarap ulangi dengan mengetik nomor Anda secara eksplisit.\n\nContoh: */stopSentinel 628123456789*" });
+                return;
+            }
             
             if (sessions[clientNumber]) {
                 sessions[clientNumber].sock.logout();
