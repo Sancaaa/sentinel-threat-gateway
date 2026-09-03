@@ -1,100 +1,125 @@
-const { default: makeWASocket, useMultiFileAuthState, downloadMediaMessage, downloadContentFromMessage, jidNormalizedUser } = require('@whiskeysockets/baileys');
-const pino = require('pino');
 const express = require('express');
+// Baileys loaded dynamically
+const pino = require('pino');
 const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
 const qrcode = require('qrcode-terminal');
 const NodeCache = require('node-cache');
 
-const messageRetryCache = new NodeCache({ stdTTL: 600 }); // Cache 10 menit untuk retry pesan
-let contactsMap = {}; // Menyimpan daftar kontak lokal
+let makeWASocket, useMultiFileAuthState, downloadContentFromMessage, jidNormalizedUser, fetchLatestBaileysVersion;
 
 const app = express();
 app.use(express.json());
 
+require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const SENTINEL_API_URL = "http://127.0.0.1:8000/webhook/ingest";
-let sock;
+const CORE_API_KEY = process.env.SENTINEL_WEBHOOK_API_KEY || "SuperSecretKey123";
 const ACTIVE_USERS_FILE = path.join(__dirname, 'wa_active_users.json');
-let activeUsers = [];
 
+let activeUsers = [];
 function loadActiveUsers() {
     if (fs.existsSync(ACTIVE_USERS_FILE)) {
-        try {
-            activeUsers = JSON.parse(fs.readFileSync(ACTIVE_USERS_FILE, 'utf8'));
-        } catch (e) {
-            console.error("Gagal membaca wa_active_users.json", e);
-        }
+        try { activeUsers = JSON.parse(fs.readFileSync(ACTIVE_USERS_FILE, 'utf8')); } catch (e) {}
     }
 }
-
 function saveActiveUsers(users) {
     fs.writeFileSync(ACTIVE_USERS_FILE, JSON.stringify(users), 'utf8');
 }
-
 loadActiveUsers();
-// [C5 FIX] API Key untuk autentikasi endpoint send-message.
-// Harus sama dengan SENTINEL_WEBHOOK_API_KEY di .env agar hanya
-// pipeline core yang bisa mengirim pesan via gateway ini.
-const GATEWAY_API_KEY = process.env.SENTINEL_WEBHOOK_API_KEY || "";
 
-// [C2 FIX] API Key yang dikirim ke Sentinel Core saat forward pesan dari WA
-const CORE_API_KEY = process.env.SENTINEL_WEBHOOK_API_KEY || "";
+const sessions = {}; // Map phoneNumber -> { sock, contactsMap, messageRetryCache }
 
-// [C5 FIX] Middleware autentikasi untuk endpoint API
-function authenticateApiKey(req, res, next) {
+const authenticateApiKey = (req, res, next) => {
     const apiKey = req.headers['x-api-key'];
-
-    if (!GATEWAY_API_KEY) {
-        return res.status(503).json({
-            error: "Server belum dikonfigurasi: SENTINEL_WEBHOOK_API_KEY belum diset."
-        });
+    if (!apiKey || apiKey !== CORE_API_KEY) {
+        return res.status(401).send({ error: "Unauthorized: Invalid API Key" });
     }
-
-    if (!apiKey || apiKey !== GATEWAY_API_KEY) {
-        return res.status(403).json({
-            error: "API Key tidak valid atau tidak disertakan. Sertakan header X-API-Key."
-        });
-    }
-
     next();
+};
+
+function extractUrls(text) {
+    return text.match(/https?:\/\/[^\s<>"]+|www\.[^\s<>"]+/g) || [];
 }
 
-async function connectToWA() {
-    const { state, saveCreds } = await useMultiFileAuthState('auth_info_baileys');
+async function createSession(phoneNumber, isGateway = false) {
+    const folderName = isGateway ? 'auth_info_baileys' : `auth_info_baileys_${phoneNumber}`;
+    const { state, saveCreds } = await useMultiFileAuthState(path.join(__dirname, folderName));
+    const { version } = await fetchLatestBaileysVersion();
     
-    sock = makeWASocket({
+    const messageRetryCache = new NodeCache({ stdTTL: 600 });
+    let contactsMap = {};
+
+    const sock = makeWASocket({
+        version,
         auth: state,
-        printQRInTerminal: true,
+        printQRInTerminal: isGateway, // Gateway pakai QR, client pakai Pairing Code
         logger: pino({ level: 'silent' }),
+        browser: ['Sentinel Gateway', 'Chrome', '1.0.0'],
         getMessage: async (key) => {
             if (key.id) {
                 const cachedMessage = messageRetryCache.get(key.id);
-                if (cachedMessage) {
-                    return cachedMessage;
-                }
+                if (cachedMessage) return cachedMessage;
             }
             return undefined;
         }
     });
 
+    sessions[phoneNumber] = { sock, contactsMap, messageRetryCache };
+
+    // Request Pairing Code untuk Client Baru
+    if (!isGateway && !sock.authState.creds.registered) {
+        setTimeout(async () => {
+            try {
+                const code = await sock.requestPairingCode(phoneNumber);
+                const formattedCode = code?.match(/.{1,4}/g)?.join('-') || code;
+                console.log(`[Pairing Code] untuk ${phoneNumber}: ${formattedCode}`);
+                
+                // Kirim kode ini ke nomor client via Gateway
+                if (sessions['gateway']) {
+                    const gatewaySock = sessions['gateway'].sock;
+                    const clientJid = `${phoneNumber}@s.whatsapp.net`;
+                    await gatewaySock.sendMessage(clientJid, { 
+                        text: `🔄 *KODE TAUTAN SENTINEL ANDA*\n\nSilakan buka aplikasi WhatsApp Anda, pilih *Perangkat Tertaut* -> *Tautkan dengan Nomor Telepon*, lalu masukkan kode berikut:\n\n*${formattedCode}*` 
+                    });
+                }
+            } catch (err) {
+                console.error(`Gagal request pairing code untuk ${phoneNumber}:`, err);
+            }
+        }, 3000); // Delay sedikit agar socket siap
+    }
+
     sock.ev.on('connection.update', (update) => {
-        const { connection, lastDisconnect, qr } = update;
-        if (qr) qrcode.generate(qr, { small: true });
+        const { connection, qr } = update;
+        if (qr && isGateway) {
+            console.log('\n[GATEWAY] Scan QR ini untuk menghidupkan Bot Pusat Sentinel:');
+            qrcode.generate(qr, { small: true });
+        }
+        
         if (connection === 'close') {
-            console.log("Koneksi terputus, mencoba menyambung ulang...");
-            connectToWA();
+            console.log(`[${phoneNumber}] Koneksi terputus, menyambung ulang...`);
+            setTimeout(() => createSession(phoneNumber, isGateway), 5000);
         } else if (connection === 'open') {
-            console.log("🚀 WA Gateway Terhubung! (Kirim /startSentinel dari nomormu untuk mengaktifkan perlindungan)");
+            console.log(`[${phoneNumber}] 🚀 Terhubung ke WhatsApp!`);
+            if (!isGateway && !activeUsers.includes(phoneNumber)) {
+                activeUsers.push(phoneNumber);
+                saveActiveUsers(activeUsers);
+                
+                // Kirim pesan selamat datang ke client itu sendiri
+                setTimeout(async () => {
+                    const selfJid = jidNormalizedUser(sock.user.id);
+                    await sock.sendMessage(selfJid, { text: "✅ **Perlindungan SENTINEL Diaktifkan.**\nSistem kini memantau grup dan obrolan Anda secara siluman. Peringatan akan dikirim ke chat ini.\nKetik */stopSentinel* ke Bot Gateway kapan saja untuk mematikan layanan." });
+                }, 2000);
+            }
         }
     });
 
-    // Simpan daftar kontak ke dalam memory
+    sock.ev.on('creds.update', saveCreds);
+
+    // Sinkronisasi Kontak Client
     sock.ev.on('contacts.upsert', (contacts) => {
         for (const contact of contacts) {
-            if (contact.id) {
-                contactsMap[contact.id] = contact.name || contact.notify || contact.verifiedName;
-            }
+            if (contact.id) contactsMap[contact.id] = contact.name || contact.notify || contact.verifiedName;
         }
     });
     sock.ev.on('contacts.update', (contacts) => {
@@ -105,152 +130,164 @@ async function connectToWA() {
         }
     });
 
-    sock.ev.on('creds.update', saveCreds);
-
     sock.ev.on('messages.upsert', async m => {
         const msg = m.messages[0];
-        
-        // Simpan pesan ke cache untuk keperluan retry (Fix bug Waiting for message)
+        if (!msg.message) return;
+
+        // Cache untuk fix encryption bug
         if (msg.key && msg.key.id && msg.message) {
             messageRetryCache.set(msg.key.id, msg.message);
         }
 
-        if (!msg.message) return;
+        if (msg.key.fromMe) return;
 
         const sender_id = msg.key.remoteJid;
         let text = msg.message.conversation || msg.message.extendedTextMessage?.text || "";
 
-        // ==========================================
-        // COMMAND HANDLING (Opt-in / Opt-out Publik)
-        // ==========================================
-        
-        if (text === "/startSentinel") {
-            if (!activeUsers.includes(sender_id)) {
-                activeUsers.push(sender_id);
-                saveActiveUsers(activeUsers);
+        // COMMAND HANDLING (HANYA GATEWAY)
+        if (isGateway && text.trim() === "/startSentinel") {
+            const clientNumber = sender_id.split('@')[0].split(':')[0];
+            
+            if (activeUsers.includes(clientNumber) && sessions[clientNumber]) {
+                await sock.sendMessage(sender_id, { text: "⚠️ Nomor Anda sudah terdaftar dan layanan sedang aktif." });
+                return;
             }
-            const selfJid = jidNormalizedUser(sender_id);
-            const sentMsg = await sock.sendMessage(selfJid, { text: "✅ **Perlindungan SENTINEL Diaktifkan.**\nSistem kini memantau tautan & file yang masuk ke chat ini.\nKetik */stopSentinel* untuk mematikan layanan." });
-            if (sentMsg && sentMsg.key && sentMsg.key.id && sentMsg.message) {
-                messageRetryCache.set(sentMsg.key.id, sentMsg.message);
-            }
+
+            await sock.sendMessage(sender_id, { text: "⏳ *Membuat Sesi Sentinel...*\n\nMohon tunggu beberapa detik, kami sedang membuat kode tautan (Pairing Code) 8-digit untuk nomor Anda." });
+            
+            // Spawn new session
+            createSession(clientNumber, false);
             return;
         }
 
-        if (text === "/stopSentinel") {
-            activeUsers = activeUsers.filter(id => id !== sender_id);
+        if (isGateway && text.trim() === "/stopSentinel") {
+            const clientNumber = sender_id.split('@')[0].split(':')[0];
+            
+            if (sessions[clientNumber]) {
+                sessions[clientNumber].sock.logout();
+                delete sessions[clientNumber];
+                const folderPath = path.join(__dirname, `auth_info_baileys_${clientNumber}`);
+                if (fs.existsSync(folderPath)) {
+                    fs.rmSync(folderPath, { recursive: true, force: true });
+                }
+            }
+            
+            activeUsers = activeUsers.filter(id => id !== clientNumber);
             saveActiveUsers(activeUsers);
-            const selfJid = jidNormalizedUser(sender_id);
-            const sentMsg = await sock.sendMessage(selfJid, { text: "❌ **Perlindungan SENTINEL Dinonaktifkan.**" });
-            if (sentMsg && sentMsg.key && sentMsg.key.id && sentMsg.message) {
-                messageRetryCache.set(sentMsg.key.id, sentMsg.message);
-            }
+            
+            await sock.sendMessage(sender_id, { text: "❌ **Perlindungan SENTINEL Dinonaktifkan.**\nSesi tertaut Anda telah dihapus dari server." });
             return;
         }
 
-        // Jangan menscan pesan bot itu sendiri
-        if (msg.key.fromMe) return;
+        // THREAT DETECTION (HANYA CLIENT, GATEWAY TIDAK MEMANTAU CHAT)
+        if (!isGateway) {
+            let urls = extractUrls(text);
+            let file_path = null;
 
-        // ==========================================
-        // THREAT DETECTION ENGINE (Silent Monitoring)
-        // ==========================================
-        
-        let urls = text.match(/https?:\/\/[^\s<>"]+|www\.[^\s<>"]+/g) || [];
-        let file_path = null;
-
-        if (msg.message.documentMessage || msg.message.documentWithCaptionMessage) {
-            let docMsg = msg.message.documentMessage || msg.message.documentWithCaptionMessage.message.documentMessage;
-            try {
-                const stream = await downloadContentFromMessage(docMsg, 'document');
-                let buffer = Buffer.from([]);
-                for await (const chunk of stream) {
-                    buffer = Buffer.concat([buffer, chunk]);
+            if (msg.message.documentMessage || msg.message.documentWithCaptionMessage) {
+                let docMsg = msg.message.documentMessage || msg.message.documentWithCaptionMessage.message.documentMessage;
+                try {
+                    const stream = await downloadContentFromMessage(docMsg, 'document');
+                    let buffer = Buffer.from([]);
+                    for await (const chunk of stream) { buffer = Buffer.concat([buffer, chunk]); }
+                    const fileName = docMsg.fileName || `temp_${Date.now()}.bin`;
+                    file_path = path.join(__dirname, '..', fileName);
+                    fs.writeFileSync(file_path, buffer);
+                } catch (err) {
+                    console.error(`[${phoneNumber}] Gagal mendownload file:`, err.message);
                 }
-                const fileName = docMsg.fileName || `temp_${Date.now()}.bin`;
-                file_path = path.join(__dirname, '..', fileName);
-                fs.writeFileSync(file_path, buffer);
-                console.log(`[WA Gateway] File terunduh: ${fileName}`);
-            } catch (err) {
-                console.error("Gagal mendownload file:", err.message);
             }
-        }
 
-        if (urls.length > 0 || file_path) {
-            try {
-                // Ambil info pengirim asli dan Grup (jika ada)
-                const actualSenderJid = msg.key.participant || sender_id;
-                const contactName = contactsMap[actualSenderJid];
-                let senderName = contactName || msg.pushName || "User Tidak Diketahui";
-                
-                let groupName = "Private Chat";
-                if (sender_id.endsWith('@g.us')) {
-                    try {
-                        const groupMeta = await sock.groupMetadata(sender_id);
-                        groupName = groupMeta.subject;
-                        senderName = `${senderName} di Grup '${groupName}'`;
-                    } catch (e) {
-                        senderName = `${senderName} di Grup Tidak Diketahui`;
+            if (urls.length > 0 || file_path) {
+                try {
+                    const actualSenderJid = msg.key.participant || sender_id;
+                    const contactName = contactsMap[actualSenderJid];
+                    let senderName = contactName || msg.pushName || "User Tidak Diketahui";
+                    
+                    let groupName = "Private Chat";
+                    if (sender_id.endsWith('@g.us')) {
+                        try {
+                            const groupMeta = await sock.groupMetadata(sender_id);
+                            groupName = groupMeta.subject;
+                            senderName = `${senderName} di Grup '${groupName}'`;
+                        } catch (e) {
+                            senderName = `${senderName} di Grup Tidak Diketahui`;
+                        }
                     }
+
+                    console.log(`[${phoneNumber}] Terdeteksi link/file dari: ${senderName}`);
+
+                    await axios.post(SENTINEL_API_URL, {
+                        sender_id: phoneNumber, // Laporan ditujukan ke client ini
+                        platform: "whatsapp",
+                        urls: urls,
+                        file_path: file_path,
+                        original_sender: senderName,
+                        original_message: text
+                    }, { headers: { 'X-API-Key': CORE_API_KEY } });
+
+                } catch (err) {
+                    console.error(`[${phoneNumber}] Error post ke Sentinel Core:`, err.message);
                 }
-
-                console.log(`[WA Gateway] Terdeteksi link/file dari: ${senderName}`);
-
-                // Kirim ke Sentinel Core (Tidak peduli sender_id-nya apa, karena nanti dibroadcast ke Admin)
-                await axios.post(SENTINEL_API_URL, {
-                    sender_id: sender_id, // Sentinel Core memerlukan parameter ini, tapi respon akan di-broadcast
-                    platform: "whatsapp",
-                    urls: urls,
-                    file_path: file_path,
-                    original_sender: senderName,
-                    original_message: text
-                }, {
-                    headers: {
-                        'X-API-Key': CORE_API_KEY
-                    }
-                });
-            } catch (err) {
-                console.error("Gagal konek Sentinel Core:", err.message);
             }
         }
     });
 }
 
-// [C5 FIX] Endpoint send-message sekarang dilindungi oleh API Key authentication middleware
+// 3. API Webhook dari Sentinel Core
 app.post('/api/send-message', authenticateApiKey, async (req, res) => {
-    const { message } = req.body;
-    if (!sock) return res.status(500).send({ error: "Sistem belum siap" });
-
-    if (!message) {
-        return res.status(400).send({ error: "Parameter 'message' wajib diisi" });
+    const { number, message } = req.body;
+    
+    if (!message || !number) {
+        return res.status(400).send({ error: "Parameter 'number' dan 'message' wajib diisi" });
     }
 
     try {
-        if (activeUsers.length === 0) {
-            console.log("[Gateway] Tidak ada Admin yang terdaftar untuk menerima alert.");
-            return res.send({ status: "skipped", reason: "No active users" });
+        const session = sessions[number];
+        if (!session) {
+            console.log(`[Gateway] Sesi untuk ${number} tidak ditemukan.`);
+            return res.status(404).send({ error: "Session not found" });
         }
 
-        // Broadcast alert ke semua Admin yang sudah /startSentinel
-        for (let adminJid of activeUsers) {
-            adminJid = jidNormalizedUser(adminJid); // Hapus akhiran :15 device ID
-            const sentMsg = await sock.sendMessage(adminJid, { text: message });
-            
-            // CRITICAL: Simpan pesan keluar ke cache untuk proses retry
-            if (sentMsg && sentMsg.key && sentMsg.key.id && sentMsg.message) {
-                messageRetryCache.set(sentMsg.key.id, sentMsg.message);
-            }
+        // Kirim ke self-chat milik client tersebut
+        const selfJid = jidNormalizedUser(session.sock.user.id);
+        const sentMsg = await session.sock.sendMessage(selfJid, { text: message });
+        
+        // Cache untuk fix encryption bug
+        if (sentMsg && sentMsg.key && sentMsg.key.id && sentMsg.message) {
+            session.messageRetryCache.set(sentMsg.key.id, sentMsg.message);
         }
-        res.send({ status: "success", broadcasted_to: activeUsers.length });
+        
+        res.send({ status: "success" });
     } catch (err) {
         console.error("Gagal mengirim pesan via API:", err);
         res.status(500).send({ error: err.message });
     }
 });
 
-app.listen(3000, () => {
-    if (!GATEWAY_API_KEY) {
-        console.warn("⚠️  PERINGATAN: SENTINEL_WEBHOOK_API_KEY belum diset! Endpoint /api/send-message akan menolak semua request.");
+async function startServer() {
+    const baileys = await import('@whiskeysockets/baileys');
+    makeWASocket = baileys.default;
+    useMultiFileAuthState = baileys.useMultiFileAuthState;
+    downloadContentFromMessage = baileys.downloadContentFromMessage;
+    jidNormalizedUser = baileys.jidNormalizedUser;
+    fetchLatestBaileysVersion = baileys.fetchLatestBaileysVersion;
+
+    // 1. Jalankan Gateway Utama
+    createSession('gateway', true);
+
+    // 2. Jalankan Sesi Client yang Sudah Ada
+    loadActiveUsers();
+    for (const clientNumber of activeUsers) {
+        if (fs.existsSync(path.join(__dirname, `auth_info_baileys_${clientNumber}`))) {
+            createSession(clientNumber, false);
+        }
     }
-    console.log("Menjalankan WhatsApp Gateway...");
-    connectToWA();
-});
+
+    const PORT = 3000;
+    app.listen(PORT, () => {
+        console.log(`Multi-Session WA Gateway berjalan di port ${PORT}`);
+    });
+}
+
+startServer();
