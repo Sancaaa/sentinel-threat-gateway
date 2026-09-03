@@ -195,9 +195,11 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
             messageRetryCache.set(msg.key.id, msg.message);
         }
 
-        if (msg.key.fromMe) return;
+        // Hapus blokir fromMe agar Self-Chat bisa digunakan
+        // if (msg.key.fromMe) return;
 
         const sender_id = msg.key.remoteJid;
+        const isFromMe = msg.key.fromMe;
         let text = msg.message.conversation || msg.message.extendedTextMessage?.text || "";
 
         // COMMAND HANDLING (HANYA GATEWAY)
@@ -211,6 +213,8 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
             }
             clientNumber = clientNumber.replace(/\D/g, '');
 
+            const replyJid = isFromMe ? sock.user.id.split(':')[0] + '@s.whatsapp.net' : sender_id;
+
             if (sender_id.includes('@lid') && !explicitNumber) {
                 await sock.sendMessage(sender_id, { text: "⚠️ Akun Anda memicu fitur Privasi WhatsApp (LID).\nHarap ulangi dengan mengetik nomor Anda secara eksplisit.\n\nContoh: */startSentinel 628123456789*" });
                 return;
@@ -218,17 +222,17 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
 
             if (sessions[clientNumber]) {
                 if (activeUsers.includes(clientNumber)) {
-                    await sock.sendMessage(sender_id, { text: "⚠️ Nomor Anda sudah terdaftar dan layanan sedang aktif." }, { quoted: msg });
+                    await sock.sendMessage(replyJid, { text: "⚠️ Nomor Anda sudah terdaftar dan layanan sedang aktif." }, { quoted: msg });
                 } else {
-                    await sock.sendMessage(sender_id, { text: "⚠️ Nomor Anda sedang dalam proses pairing. Silakan masukkan kode yang diberikan sebelumnya, atau tunggu 3 menit hingga sesi kadaluarsa sebelum mencoba lagi." }, { quoted: msg });
+                    await sock.sendMessage(replyJid, { text: "⚠️ Nomor Anda sedang dalam proses pairing. Silakan masukkan kode yang diberikan sebelumnya, atau tunggu 3 menit hingga sesi kadaluarsa sebelum mencoba lagi." }, { quoted: msg });
                 }
                 return;
             }
 
-            await sock.sendMessage(sender_id, { text: `⏳ *Membuat Sesi Sentinel...*\n\nMohon tunggu beberapa detik, kami sedang membuat kode tautan (Pairing Code) 8-digit untuk nomor ${clientNumber}.` }, { quoted: msg });
+            await sock.sendMessage(replyJid, { text: `⏳ *Membuat Sesi Sentinel...*\n\nMohon tunggu beberapa detik, kami sedang membuat kode tautan (Pairing Code) 8-digit untuk nomor ${clientNumber}.` }, { quoted: msg });
             
             // Spawn new session using original sender_id (LID) and quote the original message
-            createSession(clientNumber, false, sender_id, sock, msg);
+            createSession(clientNumber, false, replyJid, sock, msg);
             return;
         }
 
@@ -242,8 +246,10 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
             }
             clientNumber = clientNumber.replace(/\D/g, '');
 
+            const replyJid = isFromMe ? sock.user.id.split(':')[0] + '@s.whatsapp.net' : sender_id;
+
             if (sender_id.includes('@lid') && !explicitNumber) {
-                await sock.sendMessage(sender_id, { text: "⚠️ Akun Anda memicu fitur Privasi WhatsApp (LID).\nHarap ulangi dengan mengetik nomor Anda secara eksplisit.\n\nContoh: */stopSentinel 628123456789*" });
+                await sock.sendMessage(replyJid, { text: "⚠️ Akun Anda memicu fitur Privasi WhatsApp (LID).\nHarap ulangi dengan mengetik nomor Anda secara eksplisit.\n\nContoh: */stopSentinel 628123456789*" });
                 return;
             }
             
@@ -262,7 +268,7 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
             activeUsers = activeUsers.filter(id => id !== clientNumber);
             saveActiveUsers(activeUsers);
             
-            await sock.sendMessage(sender_id, { text: "❌ **Perlindungan SENTINEL Dinonaktifkan.**\nSesi tertaut Anda telah dihapus dari server." }, { quoted: msg });
+            await sock.sendMessage(replyJid, { text: "❌ **Perlindungan SENTINEL Dinonaktifkan.**\nSesi tertaut Anda telah dihapus dari server." }, { quoted: msg });
             return;
         }
 
