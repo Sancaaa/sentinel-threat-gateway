@@ -111,78 +111,80 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
             qrcode.generate(qr, { small: true });
         }
 
-        // CLIENT PAIRING: Request pairing code saat socket sudah connecting (handshake selesai)
-        // Ini HARUS dilakukan di sini, bukan di setTimeout, agar timing pasti benar
-        if (!isGateway && !pairingCodeRequested && !sock.authState.creds.registered) {
-            // Trigger pada 'connecting' state ATAU saat QR muncul (keduanya menandakan socket siap)
-            if (connection === 'connecting' || qr) {
-                pairingCodeRequested = true;
-                console.log(`[${phoneNumber}] Socket state: ${connection || 'qr-ready'}, memulai request pairing code...`);
+        // CLIENT PAIRING: Request pairing code saat QR muncul
+        // QR event = WebSocket sudah connected, server menunggu autentikasi
+        // 'connecting' state terlalu dini (WS belum selesai handshake → 428 error)
+        if (!isGateway && !pairingCodeRequested && !sock.authState.creds.registered && qr) {
+            pairingCodeRequested = true;
+            console.log(`[${phoneNumber}] QR tersedia, menunggu 1 detik sebelum request pairing code...`);
+            
+            // Delay kecil agar WS stabil sepenuhnya
+            await new Promise(resolve => setTimeout(resolve, 1000));
+            
+            try {
+                console.log(`[${phoneNumber}] Requesting pairing code untuk nomor: ${phoneNumber}`);
+                const code = await sock.requestPairingCode(phoneNumber);
+                const formattedCode = code?.match(/.{1,4}/g)?.join('-') || code;
+                console.log(`[Pairing Code] untuk ${phoneNumber}: ${formattedCode}`);
                 
-                try {
-                    const code = await sock.requestPairingCode(phoneNumber);
-                    const formattedCode = code?.match(/.{1,4}/g)?.join('-') || code;
-                    console.log(`[Pairing Code] untuk ${phoneNumber}: ${formattedCode}`);
+                // Kirim kode ini ke nomor client via Gateway
+                const gatewaySock = parentSock || (sessions['gateway'] ? sessions['gateway'].sock : null);
+                
+                if (gatewaySock && replyJid) {
+                    console.log(`[Gateway] Mengirim Pairing Code ke JID: ${replyJid}`);
                     
-                    // Kirim kode ini ke nomor client via Gateway
-                    const gatewaySock = parentSock || (sessions['gateway'] ? sessions['gateway'].sock : null);
+                    const msgContent = { 
+                        text: `🔄 *KODE TAUTAN SENTINEL ANDA*\n\nSilakan buka aplikasi WhatsApp Anda:\n1️⃣ Buka *Setelan* → *Perangkat Tertaut*\n2️⃣ Ketuk *Tautkan Perangkat*\n3️⃣ Pilih *Tautkan dengan Nomor Telepon*\n4️⃣ Masukkan kode berikut:\n\n*${formattedCode}*\n\n⚠️ Pastikan nomor ${phoneNumber} benar dan sesuai dengan akun WhatsApp Anda.\n_(Kode ini akan hangus dalam 3 menit)_` 
+                    };
+                    const sendOptions = parentMsg ? { quoted: parentMsg } : {};
                     
-                    if (gatewaySock && replyJid) {
-                        console.log(`[Gateway] Mengirim Pairing Code ke JID: ${replyJid}`);
+                    try {
+                        const sentMsg = await gatewaySock.sendMessage(replyJid, msgContent, sendOptions);
+                        console.log(`[Gateway] ✅ Pairing Code sendMessage() returned:`, JSON.stringify(sentMsg?.key || 'null'));
                         
-                        const msgContent = { 
-                            text: `🔄 *KODE TAUTAN SENTINEL ANDA*\n\nSilakan buka aplikasi WhatsApp Anda:\n1️⃣ Buka *Setelan* → *Perangkat Tertaut*\n2️⃣ Ketuk *Tautkan Perangkat*\n3️⃣ Pilih *Tautkan dengan Nomor Telepon*\n4️⃣ Masukkan kode berikut:\n\n*${formattedCode}*\n\n⚠️ Pastikan nomor ${phoneNumber} benar dan sesuai dengan akun WhatsApp Anda.\n_(Kode ini akan hangus dalam 3 menit)_` 
-                        };
-                        const sendOptions = parentMsg ? { quoted: parentMsg } : {};
+                        if (sentMsg?.key?.id && sentMsg.message && sessions['gateway']) {
+                            sessions['gateway'].messageRetryCache.set(sentMsg.key.id, sentMsg.message);
+                        }
+                    } catch (sendErr) {
+                        console.error(`[Gateway] ❌ Gagal mengirim Pairing Code:`, sendErr.message);
+                        console.error(`[Gateway] Stack:`, sendErr.stack);
+                    }
+                }
+
+                // Auto-cleanup jika user tidak memasukkan kode dalam 3 menit
+                pairingTimeout = setTimeout(async () => {
+                    if (sessions[phoneNumber] && !sessions[phoneNumber].sock.authState.creds.registered) {
+                        console.log(`[${phoneNumber}] Waktu pairing habis. Sesi dibatalkan.`);
+                        try { sessions[phoneNumber].sock.ev.removeAllListeners('creds.update'); } catch(e){}
+                        try { sessions[phoneNumber].sock.ws.close(); } catch(e){}
+                        delete sessions[phoneNumber];
                         
-                        try {
-                            const sentMsg = await gatewaySock.sendMessage(replyJid, msgContent, sendOptions);
-                            console.log(`[Gateway] ✅ Pairing Code sendMessage() returned:`, JSON.stringify(sentMsg?.key || 'null'));
-                            
-                            if (sentMsg?.key?.id && sentMsg.message && sessions['gateway']) {
-                                sessions['gateway'].messageRetryCache.set(sentMsg.key.id, sentMsg.message);
+                        setTimeout(() => {
+                            const cleanupPath = path.join(__dirname, folderName);
+                            if (fs.existsSync(cleanupPath)) fs.rmSync(cleanupPath, { recursive: true, force: true });
+                        }, 2000);
+                        
+                        if (parentSock && replyJid) {
+                            const sendOptions = parentMsg ? { quoted: parentMsg } : {};
+                            try {
+                                await parentSock.sendMessage(replyJid, { text: "⏳ *Waktu Habis*\n\nAnda tidak memasukkan kode tautan dalam waktu 3 menit. Sesi dibatalkan untuk menghemat memori server. Ketik /startSentinel jika ingin mencoba lagi." }, sendOptions);
+                            } catch (sendErr) {
+                                console.error(`[Gateway] Gagal kirim timeout notice:`, sendErr.message);
                             }
-                        } catch (sendErr) {
-                            console.error(`[Gateway] ❌ Gagal mengirim Pairing Code:`, sendErr.message);
-                            console.error(`[Gateway] Stack:`, sendErr.stack);
                         }
                     }
+                }, 180000);
 
-                    // Auto-cleanup jika user tidak memasukkan kode dalam 3 menit
-                    pairingTimeout = setTimeout(async () => {
-                        if (sessions[phoneNumber] && !sessions[phoneNumber].sock.authState.creds.registered) {
-                            console.log(`[${phoneNumber}] Waktu pairing habis. Sesi dibatalkan.`);
-                            try { sessions[phoneNumber].sock.ev.removeAllListeners('creds.update'); } catch(e){}
-                            try { sessions[phoneNumber].sock.ws.close(); } catch(e){}
-                            delete sessions[phoneNumber];
-                            
-                            setTimeout(() => {
-                                const cleanupPath = path.join(__dirname, folderName);
-                                if (fs.existsSync(cleanupPath)) fs.rmSync(cleanupPath, { recursive: true, force: true });
-                            }, 2000);
-                            
-                            if (parentSock && replyJid) {
-                                const sendOptions = parentMsg ? { quoted: parentMsg } : {};
-                                try {
-                                    await parentSock.sendMessage(replyJid, { text: "⏳ *Waktu Habis*\n\nAnda tidak memasukkan kode tautan dalam waktu 3 menit. Sesi dibatalkan untuk menghemat memori server. Ketik /startSentinel jika ingin mencoba lagi." }, sendOptions);
-                                } catch (sendErr) {
-                                    console.error(`[Gateway] Gagal kirim timeout notice:`, sendErr.message);
-                                }
-                            }
-                        }
-                    }, 180000);
-
-                } catch (err) {
-                    console.error(`Gagal request pairing code untuk ${phoneNumber}:`, err);
-                    pairingCodeRequested = false; // Allow retry
-                    const gatewaySock = parentSock || (sessions['gateway'] ? sessions['gateway'].sock : null);
-                    if (gatewaySock && replyJid) {
-                        const sendOptions = parentMsg ? { quoted: parentMsg } : {};
-                        try {
-                            await gatewaySock.sendMessage(replyJid, { text: `❌ Gagal membuat kode tautan untuk ${phoneNumber}. Pastikan format nomor benar (awali dengan 62, tanpa 0 atau +).\n\nContoh benar: 6281234567890\nContoh salah: 081234567890, +6281234567890` }, sendOptions);
-                        } catch (sendErr) {
-                            console.error(`[Gateway] Gagal kirim error notice:`, sendErr.message);
-                        }
+            } catch (err) {
+                console.error(`Gagal request pairing code untuk ${phoneNumber}:`, err);
+                pairingCodeRequested = false; // Allow retry pada QR berikutnya
+                const gatewaySock = parentSock || (sessions['gateway'] ? sessions['gateway'].sock : null);
+                if (gatewaySock && replyJid) {
+                    const sendOptions = parentMsg ? { quoted: parentMsg } : {};
+                    try {
+                        await gatewaySock.sendMessage(replyJid, { text: `❌ Gagal membuat kode tautan untuk ${phoneNumber}. Pastikan format nomor benar (awali dengan 62, tanpa 0 atau +).\n\nContoh benar: 6281234567890\nContoh salah: 081234567890, +6281234567890` }, sendOptions);
+                    } catch (sendErr) {
+                        console.error(`[Gateway] Gagal kirim error notice:`, sendErr.message);
                     }
                 }
             }
