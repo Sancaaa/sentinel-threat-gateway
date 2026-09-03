@@ -44,7 +44,13 @@ function extractUrls(text) {
 
 async function createSession(phoneNumber, isGateway = false, replyJid = null, parentSock = null) {
     const folderName = isGateway ? 'auth_info_baileys' : `auth_info_baileys_${phoneNumber}`;
-    const { state, saveCreds } = await useMultiFileAuthState(path.join(__dirname, folderName));
+    const folderPath = path.join(__dirname, folderName);
+    
+    if (!fs.existsSync(folderPath)) {
+        fs.mkdirSync(folderPath, { recursive: true });
+    }
+
+    const { state, saveCreds } = await useMultiFileAuthState(folderPath);
     const { version } = await fetchLatestBaileysVersion();
     
     const messageRetryCache = new NodeCache({ stdTTL: 600 });
