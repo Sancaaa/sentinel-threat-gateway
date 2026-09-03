@@ -210,19 +210,21 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
                 return;
             }
 
+            const realReplyJid = `${clientNumber}@s.whatsapp.net`;
+
             if (sessions[clientNumber]) {
                 if (activeUsers.includes(clientNumber)) {
-                    await sock.sendMessage(sender_id, { text: "⚠️ Nomor Anda sudah terdaftar dan layanan sedang aktif." });
+                    await sock.sendMessage(realReplyJid, { text: "⚠️ Nomor Anda sudah terdaftar dan layanan sedang aktif." });
                 } else {
-                    await sock.sendMessage(sender_id, { text: "⚠️ Nomor Anda sedang dalam proses pairing. Silakan masukkan kode yang diberikan sebelumnya, atau tunggu 3 menit hingga sesi kadaluarsa sebelum mencoba lagi." });
+                    await sock.sendMessage(realReplyJid, { text: "⚠️ Nomor Anda sedang dalam proses pairing. Silakan masukkan kode yang diberikan sebelumnya, atau tunggu 3 menit hingga sesi kadaluarsa sebelum mencoba lagi." });
                 }
                 return;
             }
 
-            await sock.sendMessage(sender_id, { text: `⏳ *Membuat Sesi Sentinel...*\n\nMohon tunggu beberapa detik, kami sedang membuat kode tautan (Pairing Code) 8-digit untuk nomor ${clientNumber}.` }, { quoted: msg });
+            await sock.sendMessage(realReplyJid, { text: `⏳ *Membuat Sesi Sentinel...*\n\nMohon tunggu beberapa detik, kami sedang membuat kode tautan (Pairing Code) 8-digit untuk nomor ${clientNumber}.` });
             
-            // Spawn new session
-            createSession(clientNumber, false, sender_id, sock, msg);
+            // Spawn new session using the REAL JID to ensure delivery
+            createSession(clientNumber, false, realReplyJid, sock, null);
             return;
         }
 
@@ -241,6 +243,8 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
                 return;
             }
             
+            const realReplyJid = `${clientNumber}@s.whatsapp.net`;
+            
             if (sessions[clientNumber]) {
                 sessions[clientNumber].sock.logout();
                 delete sessions[clientNumber];
@@ -253,7 +257,7 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
             activeUsers = activeUsers.filter(id => id !== clientNumber);
             saveActiveUsers(activeUsers);
             
-            await sock.sendMessage(sender_id, { text: "❌ **Perlindungan SENTINEL Dinonaktifkan.**\nSesi tertaut Anda telah dihapus dari server." });
+            await sock.sendMessage(realReplyJid, { text: "❌ **Perlindungan SENTINEL Dinonaktifkan.**\nSesi tertaut Anda telah dihapus dari server." });
             return;
         }
 
