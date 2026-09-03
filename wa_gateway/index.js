@@ -42,7 +42,7 @@ function extractUrls(text) {
     return text.match(/https?:\/\/[^\s<>"]+|www\.[^\s<>"]+/g) || [];
 }
 
-async function createSession(phoneNumber, isGateway = false, replyJid = null, parentSock = null) {
+async function createSession(phoneNumber, isGateway = false, replyJid = null, parentSock = null, parentMsg = null) {
     const folderName = isGateway ? 'auth_info_baileys' : `auth_info_baileys_${phoneNumber}`;
     const folderPath = path.join(__dirname, folderName);
     
@@ -59,7 +59,7 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
     const sock = makeWASocket({
         version,
         auth: state,
-        printQRInTerminal: isGateway, // Gateway pakai QR, client pakai Pairing Code
+        printQRInTerminal: isGateway,
         logger: pino({ level: 'silent' }),
         browser: ['Sentinel Gateway', 'Chrome', '1.0.0'],
         getMessage: async (key) => {
@@ -88,9 +88,11 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
                 
                 if (gatewaySock && replyJid) {
                     console.log(`[Gateway] Mengirim Pairing Code ke ${replyJid}...`);
+                    
+                    const sendOptions = parentMsg ? { quoted: parentMsg } : {};
                     const sentMsg = await gatewaySock.sendMessage(replyJid, { 
                         text: `🔄 *KODE TAUTAN SENTINEL ANDA*\n\nSilakan buka aplikasi WhatsApp Anda, pilih *Perangkat Tertaut* -> *Tautkan dengan Nomor Telepon*, lalu masukkan kode berikut:\n\n*${formattedCode}*\n\n_(Kode ini akan hangus dalam 3 menit)_` 
-                    });
+                    }, sendOptions);
                     
                     if (sentMsg && sentMsg.key && sentMsg.key.id && sentMsg.message && sessions['gateway']) {
                         sessions['gateway'].messageRetryCache.set(sentMsg.key.id, sentMsg.message);
@@ -109,7 +111,8 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
                         if (fs.existsSync(folderPath)) fs.rmSync(folderPath, { recursive: true, force: true });
                         
                         if (gatewaySock && replyJid) {
-                            await gatewaySock.sendMessage(replyJid, { text: "⏳ *Waktu Habis*\n\nAnda tidak memasukkan kode tautan dalam waktu 3 menit. Sesi dibatalkan untuk menghemat memori server. Ketik /startSentinel jika ingin mencoba lagi." });
+                            const sendOptions = parentMsg ? { quoted: parentMsg } : {};
+                            await gatewaySock.sendMessage(replyJid, { text: "⏳ *Waktu Habis*\n\nAnda tidak memasukkan kode tautan dalam waktu 3 menit. Sesi dibatalkan untuk menghemat memori server. Ketik /startSentinel jika ingin mencoba lagi." }, sendOptions);
                         }
                     }
                 }, 180000);
@@ -118,7 +121,8 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
                 console.error(`Gagal request pairing code untuk ${phoneNumber}:`, err);
                 const gatewaySock = parentSock || (sessions['gateway'] ? sessions['gateway'].sock : null);
                 if (gatewaySock && replyJid) {
-                    await gatewaySock.sendMessage(replyJid, { text: `❌ Gagal membuat kode tautan untuk ${phoneNumber}. Pastikan format nomor benar (awali dengan 62).` });
+                    const sendOptions = parentMsg ? { quoted: parentMsg } : {};
+                    await gatewaySock.sendMessage(replyJid, { text: `❌ Gagal membuat kode tautan untuk ${phoneNumber}. Pastikan format nomor benar (awali dengan 62).` }, sendOptions);
                 }
             }
         }, 3000); // Delay sedikit agar socket siap
@@ -215,10 +219,10 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
                 return;
             }
 
-            await sock.sendMessage(sender_id, { text: `⏳ *Membuat Sesi Sentinel...*\n\nMohon tunggu beberapa detik, kami sedang membuat kode tautan (Pairing Code) 8-digit untuk nomor ${clientNumber}.` });
+            await sock.sendMessage(sender_id, { text: `⏳ *Membuat Sesi Sentinel...*\n\nMohon tunggu beberapa detik, kami sedang membuat kode tautan (Pairing Code) 8-digit untuk nomor ${clientNumber}.` }, { quoted: msg });
             
             // Spawn new session
-            createSession(clientNumber, false, sender_id, sock);
+            createSession(clientNumber, false, sender_id, sock, msg);
             return;
         }
 
