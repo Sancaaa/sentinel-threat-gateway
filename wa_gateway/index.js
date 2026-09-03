@@ -104,11 +104,14 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
                 pairingTimeout = setTimeout(async () => {
                     if (sessions[phoneNumber] && !sessions[phoneNumber].sock.authState.creds.registered) {
                         console.log(`[${phoneNumber}] Waktu pairing habis. Sesi dibatalkan.`);
+                        try { sessions[phoneNumber].sock.ev.removeAllListeners('creds.update'); } catch(e){}
                         try { sessions[phoneNumber].sock.ws.close(); } catch(e){}
                         delete sessions[phoneNumber];
                         
-                        const folderPath = path.join(__dirname, folderName);
-                        if (fs.existsSync(folderPath)) fs.rmSync(folderPath, { recursive: true, force: true });
+                        setTimeout(() => {
+                            const folderPath = path.join(__dirname, folderName);
+                            if (fs.existsSync(folderPath)) fs.rmSync(folderPath, { recursive: true, force: true });
+                        }, 2000);
                         
                         if (gatewaySock && replyJid) {
                             const sendOptions = parentMsg ? { quoted: parentMsg } : {};
@@ -139,9 +142,12 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
             // Jangan reconnect otomatis jika belum terdaftar (mencegah loop tak terhingga jika pairing gagal)
             if (!isGateway && !sock.authState.creds.registered) {
                 console.log(`[${phoneNumber}] Koneksi ditutup sebelum pairing selesai. Reconnect dibatalkan.`);
+                sock.ev.removeAllListeners('creds.update');
                 delete sessions[phoneNumber];
-                const folderPath = path.join(__dirname, folderName);
-                if (fs.existsSync(folderPath)) fs.rmSync(folderPath, { recursive: true, force: true });
+                setTimeout(() => {
+                    const folderPath = path.join(__dirname, folderName);
+                    if (fs.existsSync(folderPath)) fs.rmSync(folderPath, { recursive: true, force: true });
+                }, 2000);
                 return;
             }
 
@@ -210,21 +216,19 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
                 return;
             }
 
-            const realReplyJid = `${clientNumber}@s.whatsapp.net`;
-
             if (sessions[clientNumber]) {
                 if (activeUsers.includes(clientNumber)) {
-                    await sock.sendMessage(realReplyJid, { text: "⚠️ Nomor Anda sudah terdaftar dan layanan sedang aktif." });
+                    await sock.sendMessage(sender_id, { text: "⚠️ Nomor Anda sudah terdaftar dan layanan sedang aktif." }, { quoted: msg });
                 } else {
-                    await sock.sendMessage(realReplyJid, { text: "⚠️ Nomor Anda sedang dalam proses pairing. Silakan masukkan kode yang diberikan sebelumnya, atau tunggu 3 menit hingga sesi kadaluarsa sebelum mencoba lagi." });
+                    await sock.sendMessage(sender_id, { text: "⚠️ Nomor Anda sedang dalam proses pairing. Silakan masukkan kode yang diberikan sebelumnya, atau tunggu 3 menit hingga sesi kadaluarsa sebelum mencoba lagi." }, { quoted: msg });
                 }
                 return;
             }
 
-            await sock.sendMessage(realReplyJid, { text: `⏳ *Membuat Sesi Sentinel...*\n\nMohon tunggu beberapa detik, kami sedang membuat kode tautan (Pairing Code) 8-digit untuk nomor ${clientNumber}.` });
+            await sock.sendMessage(sender_id, { text: `⏳ *Membuat Sesi Sentinel...*\n\nMohon tunggu beberapa detik, kami sedang membuat kode tautan (Pairing Code) 8-digit untuk nomor ${clientNumber}.` }, { quoted: msg });
             
-            // Spawn new session using the REAL JID to ensure delivery
-            createSession(clientNumber, false, realReplyJid, sock, null);
+            // Spawn new session using original sender_id (LID) and quote the original message
+            createSession(clientNumber, false, sender_id, sock, msg);
             return;
         }
 
@@ -243,21 +247,22 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
                 return;
             }
             
-            const realReplyJid = `${clientNumber}@s.whatsapp.net`;
-            
             if (sessions[clientNumber]) {
+                sessions[clientNumber].sock.ev.removeAllListeners('creds.update');
                 sessions[clientNumber].sock.logout();
                 delete sessions[clientNumber];
-                const folderPath = path.join(__dirname, `auth_info_baileys_${clientNumber}`);
-                if (fs.existsSync(folderPath)) {
-                    fs.rmSync(folderPath, { recursive: true, force: true });
-                }
+                setTimeout(() => {
+                    const folderPath = path.join(__dirname, `auth_info_baileys_${clientNumber}`);
+                    if (fs.existsSync(folderPath)) {
+                        fs.rmSync(folderPath, { recursive: true, force: true });
+                    }
+                }, 2000);
             }
             
             activeUsers = activeUsers.filter(id => id !== clientNumber);
             saveActiveUsers(activeUsers);
             
-            await sock.sendMessage(realReplyJid, { text: "❌ **Perlindungan SENTINEL Dinonaktifkan.**\nSesi tertaut Anda telah dihapus dari server." });
+            await sock.sendMessage(sender_id, { text: "❌ **Perlindungan SENTINEL Dinonaktifkan.**\nSesi tertaut Anda telah dihapus dari server." }, { quoted: msg });
             return;
         }
 
