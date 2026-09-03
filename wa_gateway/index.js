@@ -82,7 +82,7 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
     const sock = makeWASocket({
         auth: state,
         logger: pino({ level: isGateway ? 'warn' : 'silent' }),
-        browser: ['Sentinel Gateway', 'Chrome', '1.0.0'],
+        browser: ['Ubuntu', 'Chrome', '22.04.4'],
         markOnlineOnConnect: false,
         getMessage: async (key) => {
             if (key.id) {
