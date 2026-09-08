@@ -70,14 +70,17 @@ def handle_message(message):
         urls = re.findall(r'https?://(?:[-\w.]|(?:%[\da-fA-F]{2}))+[/\w\-.~:?#[\]@!$&\'()*+,;=]*', message.text)
         
     if message.document:
+        print(f"[DEBUG] Document received: {message.document.file_name} (Mime: {message.document.mime_type})")
         try:
+            print(f"[DEBUG] Attempting to download file_id: {message.document.file_id}")
             file_info = bot.get_file(message.document.file_id)
             downloaded_file = bot.download_file(file_info.file_path)
             file_path = os.path.abspath(f"temp_{message.document.file_name}")
             with open(file_path, 'wb') as new_file:
                 new_file.write(downloaded_file)
+            print(f"[DEBUG] File successfully downloaded and saved to: {file_path}")
         except Exception as e:
-            print(f"Gagal download dari Tele: {e}")
+            print(f"[ERROR] Gagal download dari Tele: {e}")
 
     if urls or file_path:
         sender_name = message.from_user.first_name
@@ -93,9 +96,16 @@ def handle_message(message):
             "original_message": message.text or message.caption or "",
             "msg_id": str(message.message_id)
         }
+        
+        print(f"[DEBUG] Sending payload to Sentinel Core: {SENTINEL_URL}")
+        print(f"[DEBUG] Payload content: {payload}")
+        
         try:
-            requests.post(SENTINEL_URL, json=payload, headers={"X-API-Key": WEBHOOK_API_KEY}, timeout=10)
+            response = requests.post(SENTINEL_URL, json=payload, headers={"X-API-Key": WEBHOOK_API_KEY}, timeout=10)
+            print(f"[DEBUG] Sentinel Core response status: {response.status_code}")
+            print(f"[DEBUG] Sentinel Core response text: {response.text}")
         except Exception as e:
+            print(f"[ERROR] Request to Sentinel Core failed: {e}")
             bot.send_message(chat_id, "Sistem keamanan sedang offline.")
 
 print("🚀 Telegram Gateway Berjalan! (Menunggu /startSentinel)")
