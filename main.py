@@ -26,6 +26,10 @@ WEBHOOK_API_KEY = os.getenv("SENTINEL_WEBHOOK_API_KEY", "")
 # Semua file_path yang masuk via webhook HARUS berada di dalam direktori ini.
 QUARANTINE_DIR = os.path.abspath(os.getenv("SENTINEL_QUARANTINE_DIR", "./quarantine"))
 
+# [P3] In-memory chat session storage untuk percakapan interaktif.
+# Format: { "sender_id": [ {"role": "assistant", "content": "..."}, {"role": "user", "content": "..."}, ... ] }
+CHAT_MEMORY = {}
+
 
 # ---------- Pydantic Model untuk Validasi Input (bonus: M7 partial fix) ----------
 
@@ -46,6 +50,21 @@ class IngestPayload(BaseModel):
             raise ValueError(f"Platform harus salah satu dari: {', '.join(allowed)}")
         return v.lower()
 
+
+class ChatPayload(BaseModel):
+    """[P3] Payload untuk endpoint chat interaktif."""
+    sender_id: str
+    platform: str
+    message: str
+    msg_id: Optional[str] = None
+
+    @field_validator("platform")
+    @classmethod
+    def platform_must_be_valid(cls, v):
+        allowed = {"telegram", "whatsapp"}
+        if v.lower() not in allowed:
+            raise ValueError(f"Platform harus salah satu dari: {', '.join(allowed)}")
+        return v.lower()
 
 # ---------- Helper Functions ----------
 
@@ -193,6 +212,12 @@ async def process_threat_pipeline(
 
         print("[Lapis 5] Memanggil DeepSeek AI (Hermes)...")
         ai_warning = generate_hermes_alert(scan_report)
+
+        # [P3] Simpan peringatan pertama ke memori agar AI ingat konteks saat user membalas
+        CHAT_MEMORY[sender_id] = [
+            {"role": "assistant", "content": ai_warning}
+        ]
+
         send_alert_to_user(sender_id, platform, ai_warning, msg_id)
 
     except Exception as e:
@@ -232,4 +257,59 @@ async def ingest_message(
         payload.original_message,
         payload.msg_id
     )
+    return {"status": "ok"}
+
+
+# ---------- [P3] Chat Interaktif ----------
+
+async def process_chat_reply(payload: ChatPayload):
+    """
+    [P3] Background task untuk memproses balasan chat interaktif dari user.
+    Mengambil histori percakapan, menambahkan pesan baru, dan memanggil AI
+    dengan konteks penuh agar jawaban AI koheren dan kontekstual.
+    """
+    try:
+        print(f"\n[Chat] Memproses balasan dari {payload.sender_id}: \"{payload.message[:50]}...\"")
+
+        # Ambil histori percakapan sebelumnya (jika ada)
+        history = CHAT_MEMORY.get(payload.sender_id, [])
+
+        # Tambahkan pesan user ke histori
+        history.append({"role": "user", "content": payload.message})
+
+        # Panggil AI dengan seluruh riwayat percakapan
+        ai_reply = generate_hermes_alert(chat_history=history)
+
+        # Simpan balasan AI ke histori
+        history.append({"role": "assistant", "content": ai_reply})
+
+        # Batasi histori maks 10 pesan terakhir agar RAM tidak membengkak
+        CHAT_MEMORY[payload.sender_id] = history[-10:]
+
+        # Kirim balasan ke user
+        send_alert_to_user(payload.sender_id, payload.platform, ai_reply, payload.msg_id)
+
+    except Exception as e:
+        print(f"[Chat Error] {e}")
+
+
+@app.post("/webhook/chat")
+async def chat_reply(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    x_api_key: Optional[str] = Header(None, alias="X-API-Key")
+):
+    """[P3] Endpoint untuk menerima balasan chat interaktif dari user WA/Telegram."""
+    # Verifikasi API Key
+    verify_api_key(x_api_key)
+
+    # Parse dan validasi payload
+    try:
+        body = await request.json()
+        payload = ChatPayload(**body)
+    except Exception as e:
+        raise HTTPException(status_code=422, detail=f"Payload tidak valid: {str(e)}")
+
+    # Lempar ke background task
+    background_tasks.add_task(process_chat_reply, payload)
     return {"status": "ok"}
