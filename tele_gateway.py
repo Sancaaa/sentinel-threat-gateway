@@ -75,7 +75,12 @@ def handle_message(message):
             print(f"[DEBUG] Attempting to download file_id: {message.document.file_id}")
             file_info = bot.get_file(message.document.file_id)
             downloaded_file = bot.download_file(file_info.file_path)
-            file_path = os.path.abspath(f"temp_{message.document.file_name}")
+            
+            # Buat direktori quarantine jika belum ada
+            quarantine_dir = os.path.abspath("quarantine")
+            os.makedirs(quarantine_dir, exist_ok=True)
+            
+            file_path = os.path.join(quarantine_dir, f"temp_{message.document.file_name}")
             with open(file_path, 'wb') as new_file:
                 new_file.write(downloaded_file)
             print(f"[DEBUG] File successfully downloaded and saved to: {file_path}")
