@@ -112,6 +112,24 @@ def handle_message(message):
         except Exception as e:
             print(f"[ERROR] Request to Sentinel Core failed: {e}")
             bot.send_message(chat_id, "Sistem keamanan sedang offline.")
+            
+    elif message.text:
+        # [P3] Rute Interaktif: Kirim chat biasa ke endpoint /webhook/chat
+        CHAT_URL = "http://127.0.0.1:8000/webhook/chat"
+        print(f"[DEBUG] Obrolan teks terdeteksi, mengirim ke Sentinel Core: {CHAT_URL}")
+        
+        chat_payload = {
+            "sender_id": chat_id,
+            "platform": "telegram",
+            "message": message.text,
+            "msg_id": str(message.message_id)
+        }
+        
+        try:
+            response = requests.post(CHAT_URL, json=chat_payload, headers={"X-API-Key": WEBHOOK_API_KEY}, timeout=10)
+            print(f"[DEBUG] Sentinel Chat response status: {response.status_code}")
+        except Exception as e:
+            print(f"[ERROR] Request chat ke Sentinel Core gagal: {e}")
 
 print("🚀 Telegram Gateway Berjalan! (Menunggu /startSentinel)")
 bot.infinity_polling()
