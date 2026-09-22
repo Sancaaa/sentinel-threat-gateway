@@ -12,7 +12,8 @@ let makeWASocket,
   useMultiFileAuthState,
   downloadContentFromMessage,
   jidNormalizedUser,
-  Browsers;
+  Browsers,
+  fetchLatestWaWebVersion;
 
 const app = express();
 app.use(express.json());
@@ -54,6 +55,43 @@ const pendingLinks = new Map();
 /** Ekstrak status code disconnect dari Boom/Error Baileys dalam berbagai bentuk. */
 function getStatusCode(err) {
   return err?.output?.statusCode ?? err?.statusCode ?? err?.data?.code ?? null;
+}
+
+/**
+ * Versi protokol WhatsApp Web yang dilaporkan saat handshake.
+ *
+ * Baileys membawa versi statis yang tertanam di library dan cepat kedaluwarsa.
+ * Begitu versi kita di bawah minimum yang diterima server, WhatsApp menutup
+ * koneksi SEBELUM mengirim <pair-device> — gejalanya 428 berulang dan QR tidak
+ * pernah terbit. Karena itu versi live diambil saat runtime, dengan batas waktu
+ * supaya kegagalan jaringan tidak menggantung proses.
+ */
+let WA_VERSION = null;
+
+async function resolveWaVersion() {
+  if (WA_VERSION) return WA_VERSION;
+
+  try {
+    const res = await Promise.race([
+      fetchLatestWaWebVersion(),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error("timeout")), 15000),
+      ),
+    ]);
+    if (res?.version?.length) {
+      WA_VERSION = res.version;
+      console.log(
+        `[Init] Versi WhatsApp Web (live): ${WA_VERSION.join(".")}`,
+      );
+      return WA_VERSION;
+    }
+  } catch (e) {
+    console.warn(
+      `[Init] ⚠️ Gagal ambil versi WA live (${e.message}). Memakai versi bawaan Baileys.`,
+    );
+  }
+
+  return undefined; // biarkan Baileys memakai versi defaultnya
 }
 
 /**
@@ -196,10 +234,13 @@ async function createSession(sessionKey, isGateway = false) {
     } catch (e) {}
   }
 
+  const waVersion = await resolveWaVersion();
+
   const sock = makeWASocket({
     auth: state,
     logger: pino({ level: isGateway ? "debug" : "silent" }),
     browser: BROWSER_IDENTITY,
+    ...(waVersion ? { version: waVersion } : {}),
     markOnlineOnConnect: false,
     getMessage: async (key) => {
       if (key.id) {
@@ -663,7 +704,14 @@ async function startServer() {
   downloadContentFromMessage = baileys.downloadContentFromMessage;
   jidNormalizedUser = baileys.jidNormalizedUser;
   Browsers = baileys.Browsers;
+  fetchLatestWaWebVersion = baileys.fetchLatestWaWebVersion;
   BROWSER_IDENTITY = Browsers.windows("Desktop");
+
+  if (!fetchLatestWaWebVersion) {
+    console.warn(
+      "[Init] ⚠️ fetchLatestWaWebVersion tidak tersedia — memakai versi statis Baileys.",
+    );
+  }
 
   console.log(`[Init] Baileys loaded successfully`);
   console.log(
