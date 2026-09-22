@@ -7,7 +7,7 @@ const path = require('path');
 const qrcode = require('qrcode-terminal');
 const NodeCache = require('node-cache');
 
-let makeWASocket, useMultiFileAuthState, downloadContentFromMessage, jidNormalizedUser, isLidUser;
+let makeWASocket, useMultiFileAuthState, downloadContentFromMessage, jidNormalizedUser, isLidUser, Browsers;
 
 const app = express();
 app.use(express.json());
@@ -82,7 +82,7 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
     const sock = makeWASocket({
         auth: state,
         logger: pino({ level: isGateway ? 'warn' : 'silent' }),
-        browser: ['Ubuntu', 'Chrome', '22.04.4'],
+        browser: Browsers.ubuntu('Chrome'),
         markOnlineOnConnect: false,
         getMessage: async (key) => {
             if (key.id) {
@@ -100,29 +100,11 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
     sessions[phoneNumber] = { sock, contactsMap, messageRetryCache };
 
     let pairingTimeout = null;
-    let pairingCodeRequested = false; // Flag untuk mencegah request ganda
 
-    sock.ev.on('connection.update', async (update) => {
-        const { connection, qr } = update;
-        
-        // GATEWAY: Tampilkan QR Code
-        if (qr && isGateway) {
-            console.log('\n[GATEWAY] Scan QR ini untuk menghidupkan Bot Pusat Sentinel:');
-            qrcode.generate(qr, { small: true });
-        }
-
-        // CLIENT PAIRING: Request pairing code saat QR muncul
-        // QR event = WebSocket sudah connected, server menunggu autentikasi
-        // 'connecting' state terlalu dini (WS belum selesai handshake → 428 error)
-        if (!isGateway && !pairingCodeRequested && !sock.authState.creds.registered && qr) {
-            pairingCodeRequested = true;
-            console.log(`[${phoneNumber}] QR tersedia, menunggu 1 detik sebelum request pairing code...`);
-            
-            // Delay kecil agar WS stabil sepenuhnya
-            await new Promise(resolve => setTimeout(resolve, 1000));
-            
+    if (!isGateway && !sock.authState.creds.registered) {
+        console.log(`[${phoneNumber}] Meminta pairing code untuk nomor: ${phoneNumber}...`);
+        setTimeout(async () => {
             try {
-                console.log(`[${phoneNumber}] Requesting pairing code untuk nomor: ${phoneNumber}`);
                 const code = await sock.requestPairingCode(phoneNumber);
                 const formattedCode = code?.match(/.{1,4}/g)?.join('-') || code;
                 console.log(`[Pairing Code] untuk ${phoneNumber}: ${formattedCode}`);
@@ -177,7 +159,6 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
 
             } catch (err) {
                 console.error(`Gagal request pairing code untuk ${phoneNumber}:`, err);
-                pairingCodeRequested = false; // Allow retry pada QR berikutnya
                 const gatewaySock = parentSock || (sessions['gateway'] ? sessions['gateway'].sock : null);
                 if (gatewaySock && replyJid) {
                     const sendOptions = parentMsg ? { quoted: parentMsg } : {};
@@ -188,8 +169,18 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
                     }
                 }
             }
-        }
+        }, 2000); // Delay slightly to ensure socket initializes
+    }
+
+    sock.ev.on('connection.update', async (update) => {
+        const { connection, qr } = update;
         
+        // GATEWAY: Tampilkan QR Code
+        if (qr && isGateway) {
+            console.log('\n[GATEWAY] Scan QR ini untuk menghidupkan Bot Pusat Sentinel:');
+            qrcode.generate(qr, { small: true });
+        }
+
         if (connection === 'close') {
             const statusCode = update.lastDisconnect?.error?.output?.statusCode;
             const isLoggedOut = statusCode === 401; // 401 adalah LoggedOut
@@ -463,6 +454,23 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
                 } catch (err) {
                     console.error(`[${phoneNumber}] Error post ke Sentinel Core:`, err.message);
                 }
+            } else if (text.trim()) {
+                // [P3] Obrolan Interaktif Khusus WhatsApp
+                const selfJid = jidNormalizedUser(sock.user.id);
+                // Hanya kirim ke AI jika pesan diketik oleh user (fromMe) di "Self-Chat" (pesan ke diri sendiri)
+                if (isFromMe && sender_id === selfJid) {
+                    try {
+                        console.log(`[${phoneNumber}] Teks biasa terdeteksi di Self-Chat, mengirim ke AI Interaktif...`);
+                        await axios.post("http://127.0.0.1:8000/webhook/chat", {
+                            sender_id: phoneNumber,
+                            platform: "whatsapp",
+                            message: text,
+                            msg_id: msg.key.id
+                        }, { headers: { 'X-API-Key': CORE_API_KEY } });
+                    } catch (err) {
+                        console.error(`[${phoneNumber}] Error post chat interaktif:`, err.message);
+                    }
+                }
             }
         }
     });
@@ -514,6 +522,7 @@ async function startServer() {
     
     // isLidUser mungkin tersedia di v7, fallback jika tidak
     isLidUser = baileys.isLidUser || ((jid) => jid?.includes('@lid'));
+    Browsers = baileys.Browsers;
     
     console.log(`[Init] Baileys loaded successfully`);
     console.log(`[Init] Available exports: ${Object.keys(baileys).filter(k => typeof baileys[k] === 'function').slice(0, 15).join(', ')}...`);

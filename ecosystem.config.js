@@ -6,11 +6,13 @@ module.exports = {
       args   : "main:app --host 0.0.0.0 --port 8000",
       interpreter: "none"
     },
+    /* 
     {
       name   : "sentinel-tele-bot",
       script : "tele_gateway.py",
       interpreter: "venv/bin/python"
     },
+    */
     {
       name   : "sentinel-wa-bot",
       script : "index.js",

@@ -9,8 +9,8 @@ start "SENTINEL Core (FastAPI)" cmd /k "uvicorn main:app --host 127.0.0.1 --port
 
 timeout /t 3 /nobreak > nul
 
-echo [2/3] Menyalakan Telinga Telegram...
-start "SENTINEL Telegram Gateway" cmd /k "python tele_gateway.py"
+REM echo [2/3] Menyalakan Telinga Telegram... (DINONAKTIFKAN SEMENTARA)
+REM start "SENTINEL Telegram Gateway" cmd /k "python tele_gateway.py"
 
 echo [3/3] Menyalakan Telinga WhatsApp...
 echo Tunggu sebentar hingga QR Code WhatsApp muncul...
