@@ -4,10 +4,10 @@ const pino = require('pino');
 const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
-const qrcode = require('qrcode-terminal');
+const qrcode = require('qrcode');
 const NodeCache = require('node-cache');
 
-let makeWASocket, useMultiFileAuthState, downloadContentFromMessage, jidNormalizedUser, isLidUser, Browsers;
+let makeWASocket, useMultiFileAuthState, downloadContentFromMessage, jidNormalizedUser, Browsers;
 
 const app = express();
 app.use(express.json());
@@ -28,7 +28,83 @@ function saveActiveUsers(users) {
 }
 loadActiveUsers();
 
-const sessions = {}; // Map phoneNumber -> { sock, contactsMap, messageRetryCache }
+const sessions = {}; // Map sessionKey -> { sock, contactsMap, messageRetryCache }
+
+// Identitas browser/device yang dilaporkan ke WhatsApp. Diisi di startServer()
+// setelah modul Baileys (ESM) selesai dimuat — 'Windows'/'Desktop' membuat
+// WhatsApp mengenali ini sebagai WhatsApp Desktop, bukan browser web biasa.
+// Identitas browser/device yang dilaporkan ke WhatsApp. Nilai akhir diisi di
+// startServer() setelah modul Baileys (ESM) dimuat — 'Windows'/'Desktop' membuat
+// WhatsApp mengenali ini sebagai WhatsApp Desktop, bukan browser web biasa.
+let BROWSER_IDENTITY = ['Windows', 'Desktop', '10.0.22631'];
+const GATEWAY_KEY = 'gateway';
+const LINK_REQUEST_TTL_MS = 3 * 60 * 1000; // QR dianggap kadaluarsa setelah 3 menit
+
+// Permintaan linking yang sedang menunggu scan QR: replyJid -> { at, quoted }
+const pendingLinks = new Map();
+
+/** Ekstrak status code disconnect dari Boom/Error Baileys dalam berbagai bentuk. */
+function getStatusCode(err) {
+    return err?.output?.statusCode ?? err?.statusCode ?? err?.data?.code ?? null;
+}
+
+/**
+ * QR terakhir dari handshake gateway. QR dari handshake sebelumnya masih bisa
+ * dipakai selama belum hangus, jadi /startSentinel saat socket sudah terhubung
+ * tidak perlu memutus koneksi bot dan membuat semua client lain reconnect.
+ */
+let lastGatewayQr = null;
+
+const QR_CAPTION = '🔗 *TAUTKAN SENTINEL KE WHATSAPP ANDA*\n\n' +
+    'Buka aplikasi WhatsApp di HP nomor yang ingin dilindungi:\n' +
+    '1️⃣ Ketuk *Setelan* → *Perangkat Tertaut*\n' +
+    '2️⃣ Ketuk *Tautkan Perangkat*\n' +
+    '3️⃣ Arahkan kamera ke QR di atas\n\n' +
+    '⚠️ QR ini hangus dalam 3 menit.\n' +
+    '_(Kalau sudah hangus, ketik /startSentinel lagi untuk minta QR baru)_';
+
+/** Kirim string QR sebagai gambar ke satu JID. */
+async function sendLinkQrTo(sock, replyJid, qrString, quoted) {
+    console.log(`[Gateway] Mengirim QR tautan ke JID: ${replyJid}`);
+    const imageBuffer = await qrcode.toBuffer(qrString, { width: 512, margin: 2 });
+    const sentMsg = await sock.sendMessage(replyJid, {
+        image: imageBuffer,
+        mimetype: 'image/png',
+        caption: QR_CAPTION
+    }, quoted ? { quoted } : {});
+
+    if (sentMsg?.key?.id && sentMsg.message && sessions[GATEWAY_KEY]) {
+        sessions[GATEWAY_KEY].messageRetryCache.set(sentMsg.key.id, sentMsg.message);
+    }
+    return sentMsg;
+}
+
+/**
+ * Distribusikan QR baru ke semua pengirim yang menunggu di pendingLinks.
+ * Dipanggil dari connection.update saat QR baru terbit.
+ */
+async function flushPendingLinks(qr) {
+    const gatewaySock = sessions[GATEWAY_KEY]?.sock;
+    if (!gatewaySock || !qr) return;
+
+    const now = Date.now();
+    for (const [replyJid, req] of pendingLinks.entries()) {
+        pendingLinks.delete(replyJid);
+        if (now - req.at > LINK_REQUEST_TTL_MS) {
+            try {
+                await gatewaySock.sendMessage(replyJid, {
+                    text: '⏳ *Waktu Habis*\n\nPermintaan QR tautan sudah kadaluarsa. Ketik */startSentinel* untuk mencoba lagi.'
+                }, req.quoted ? { quoted: req.quoted } : {});
+            } catch (e) { console.error('[Gateway] Gagal kirim timeout notice:', e.message); }
+            continue;
+        }
+        try {
+            await sendLinkQrTo(gatewaySock, replyJid, qr, req.quoted);
+        } catch (err) {
+            console.error(`[Gateway] ❌ Gagal kirim QR ke ${replyJid}:`, err.message);
+        }
+    }
+}
 
 const authenticateApiKey = (req, res, next) => {
     const apiKey = req.headers['x-api-key'];
@@ -57,32 +133,38 @@ function getReplyJid(sock, msg) {
 }
 
 /**
- * Extract a phone number from a JID for display/pairing purposes.
- * Works for both @s.whatsapp.net and @lid JIDs.
- * For LID JIDs, the number part is opaque and NOT a phone number.
+ * Buat socket Baileys. Sekarang hanya satu sesi yang berjalan: bot utama
+ * (gateway). Sesi client per-nomor sudah tidak dipakai karena penautan
+ * dilakukan lewat QR, bukan kode 8 karakter.
  */
-function extractPhoneFromJid(jid) {
-    if (!jid) return null;
-    return jid.split('@')[0].split(':')[0].replace(/\D/g, '');
-}
-
-async function createSession(phoneNumber, isGateway = false, replyJid = null, parentSock = null, parentMsg = null) {
-    const folderName = isGateway ? 'auth_info_baileys' : `auth_info_baileys_${phoneNumber}`;
+async function createSession(sessionKey, isGateway = false) {
+    const folderName = isGateway ? 'auth_info_baileys' : `auth_info_baileys_${sessionKey}`;
     const folderPath = path.join(__dirname, folderName);
-    
+
     if (!fs.existsSync(folderPath)) {
         fs.mkdirSync(folderPath, { recursive: true });
     }
 
     const { state, saveCreds } = await useMultiFileAuthState(folderPath);
-    
+
     const messageRetryCache = new NodeCache({ stdTTL: 600 });
     let contactsMap = {};
+
+    // Tutup socket lama untuk nomor ini kalau ada. Tanpa ini, socket lama tetap
+    // terdaftar di 'connection.update' dan ikut memicu reconnect -> dua socket
+    // balapan menulis creds.json yang sama.
+    const previous = sessions[sessionKey]?.sock;
+    if (previous) {
+        try { previous.ev.removeAllListeners('connection.update'); } catch (e) {}
+        try { previous.ev.removeAllListeners('creds.update'); } catch (e) {}
+        try { previous.ev.removeAllListeners('messages.upsert'); } catch (e) {}
+        try { previous.end(new Error('Superseded by new session')); } catch (e) {}
+    }
 
     const sock = makeWASocket({
         auth: state,
         logger: pino({ level: isGateway ? 'warn' : 'silent' }),
-        browser: Browsers.ubuntu('Chrome'),
+        browser: BROWSER_IDENTITY,
         markOnlineOnConnect: false,
         getMessage: async (key) => {
             if (key.id) {
@@ -97,99 +179,29 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
         }
     });
 
-    sessions[phoneNumber] = { sock, contactsMap, messageRetryCache };
-
-    let pairingTimeout = null;
-
-    if (!isGateway && !sock.authState.creds.registered) {
-        console.log(`[${phoneNumber}] Meminta pairing code untuk nomor: ${phoneNumber}...`);
-        setTimeout(async () => {
-            try {
-                const code = await sock.requestPairingCode(phoneNumber);
-                const formattedCode = code?.match(/.{1,4}/g)?.join('-') || code;
-                console.log(`[Pairing Code] untuk ${phoneNumber}: ${formattedCode}`);
-                
-                // Kirim kode ini ke nomor client via Gateway
-                const gatewaySock = parentSock || (sessions['gateway'] ? sessions['gateway'].sock : null);
-                
-                if (gatewaySock && replyJid) {
-                    console.log(`[Gateway] Mengirim Pairing Code ke JID: ${replyJid}`);
-                    
-                    const msgContent = { 
-                        text: `🔄 *KODE TAUTAN SENTINEL ANDA*\n\nSilakan buka aplikasi WhatsApp Anda:\n1️⃣ Buka *Setelan* → *Perangkat Tertaut*\n2️⃣ Ketuk *Tautkan Perangkat*\n3️⃣ Pilih *Tautkan dengan Nomor Telepon*\n4️⃣ Masukkan kode berikut:\n\n*${formattedCode}*\n\n⚠️ Pastikan nomor ${phoneNumber} benar dan sesuai dengan akun WhatsApp Anda.\n_(Kode ini akan hangus dalam 3 menit)_` 
-                    };
-                    const sendOptions = parentMsg ? { quoted: parentMsg } : {};
-                    
-                    try {
-                        const sentMsg = await gatewaySock.sendMessage(replyJid, msgContent, sendOptions);
-                        console.log(`[Gateway] ✅ Pairing Code sendMessage() returned:`, JSON.stringify(sentMsg?.key || 'null'));
-                        
-                        if (sentMsg?.key?.id && sentMsg.message && sessions['gateway']) {
-                            sessions['gateway'].messageRetryCache.set(sentMsg.key.id, sentMsg.message);
-                        }
-                    } catch (sendErr) {
-                        console.error(`[Gateway] ❌ Gagal mengirim Pairing Code:`, sendErr.message);
-                        console.error(`[Gateway] Stack:`, sendErr.stack);
-                    }
-                }
-
-                // Auto-cleanup jika user tidak memasukkan kode dalam 3 menit
-                pairingTimeout = setTimeout(async () => {
-                    if (sessions[phoneNumber] && !sessions[phoneNumber].sock.authState.creds.registered) {
-                        console.log(`[${phoneNumber}] Waktu pairing habis. Sesi dibatalkan.`);
-                        try { sessions[phoneNumber].sock.ev.removeAllListeners('creds.update'); } catch(e){}
-                        try { sessions[phoneNumber].sock.ws.close(); } catch(e){}
-                        delete sessions[phoneNumber];
-                        
-                        setTimeout(() => {
-                            const cleanupPath = path.join(__dirname, folderName);
-                            if (fs.existsSync(cleanupPath)) fs.rmSync(cleanupPath, { recursive: true, force: true });
-                        }, 2000);
-                        
-                        if (parentSock && replyJid) {
-                            const sendOptions = parentMsg ? { quoted: parentMsg } : {};
-                            try {
-                                await parentSock.sendMessage(replyJid, { text: "⏳ *Waktu Habis*\n\nAnda tidak memasukkan kode tautan dalam waktu 3 menit. Sesi dibatalkan untuk menghemat memori server. Ketik /startSentinel jika ingin mencoba lagi." }, sendOptions);
-                            } catch (sendErr) {
-                                console.error(`[Gateway] Gagal kirim timeout notice:`, sendErr.message);
-                            }
-                        }
-                    }
-                }, 180000);
-
-            } catch (err) {
-                console.error(`Gagal request pairing code untuk ${phoneNumber}:`, err);
-                const gatewaySock = parentSock || (sessions['gateway'] ? sessions['gateway'].sock : null);
-                if (gatewaySock && replyJid) {
-                    const sendOptions = parentMsg ? { quoted: parentMsg } : {};
-                    try {
-                        await gatewaySock.sendMessage(replyJid, { text: `❌ Gagal membuat kode tautan untuk ${phoneNumber}. Pastikan format nomor benar (awali dengan 62, tanpa 0 atau +).\n\nContoh benar: 6281234567890\nContoh salah: 081234567890, +6281234567890` }, sendOptions);
-                    } catch (sendErr) {
-                        console.error(`[Gateway] Gagal kirim error notice:`, sendErr.message);
-                    }
-                }
-            }
-        }, 2000); // Delay slightly to ensure socket initializes
-    }
+    sessions[sessionKey] = { sock, contactsMap, messageRetryCache };
 
     sock.ev.on('connection.update', async (update) => {
-        const { connection, qr } = update;
-        
-        // GATEWAY: Tampilkan QR Code
+        const { connection, qr, lastDisconnect } = update;
+        const statusCode = getStatusCode(lastDisconnect?.error);
+
+        // GATEWAY: QR pairing. Bot utama sendiri TIDAK bisa menautkan device lain
+        // lewat kode 8 karakter — hanya HP primary yang berhak. Karena itu QR yang
+        // diterbitkan di sini adalah QR untuk bot utama; HP client yang memindainya.
         if (qr && isGateway) {
-            console.log('\n[GATEWAY] Scan QR ini untuk menghidupkan Bot Pusat Sentinel:');
-            qrcode.generate(qr, { small: true });
+            console.log('[GATEWAY] 🔑 QR pairing diterbitkan. Kirim ke client yang meminta /startSentinel.');
+            lastGatewayQr = qr;
+            flushPendingLinks(qr);
         }
 
         if (connection === 'close') {
-            const statusCode = update.lastDisconnect?.error?.output?.statusCode;
-            console.log(`[${phoneNumber}] Koneksi terputus. Status Code: ${statusCode || 'unknown'}`);
-            
-            // 1. Jika Logged Out (401), JANGAN Reconnect. Hapus kredensial.
+            console.log(`[${sessionKey}] Koneksi terputus. Status Code: ${statusCode || 'unknown'}`);
+
+            // 1. Logged Out (401): JANGAN reconnect, hapus kredensial.
             if (statusCode === 401) {
-                console.log(`[${phoneNumber}] Sesi LoggedOut (401). Menghapus kredensial.`);
+                console.log(`[${sessionKey}] Sesi LoggedOut (401). Menghapus kredensial.`);
                 sock.ev.removeAllListeners('creds.update');
-                delete sessions[phoneNumber];
+                delete sessions[sessionKey];
                 setTimeout(() => {
                     const cleanupPath = path.join(__dirname, folderName);
                     if (fs.existsSync(cleanupPath)) fs.rmSync(cleanupPath, { recursive: true, force: true });
@@ -197,59 +209,43 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
                 return;
             }
 
-            // 2. Jika Akses Ditolak/Banned (403), JANGAN Reconnect.
+            // 2. Akses Ditolak/Banned (403): JANGAN reconnect.
             if (statusCode === 403) {
-                console.log(`[${phoneNumber}] 🚨 AKSES DITOLAK (403). Nomor mungkin dibatasi. Menghentikan auto-reconnect untuk mencegah BANNED permanen.`);
+                console.log(`[${sessionKey}] 🚨 AKSES DITOLAK (403). Nomor mungkin dibatasi. Menghentikan auto-reconnect untuk mencegah BANNED permanen.`);
                 return;
             }
 
-            // 3. Smart Backoff (Mencegah Spam / Infinite Reconnect Loop)
-            let delay = 5000; // Default 5 detik
-            
+            // 3. Smart Backoff
+            let delay = 5000;
             if (statusCode === 515) {
-                // 515: Restart Required (Aman, minta reconnect instan)
-                delay = 2000;
+                delay = 2000; // Restart Required — server minta reconnect
+            } else if (statusCode === 428) {
+                // 428: Precondition Required — WhatsApp menahan koneksi (anti-spam).
+                // Reconnect cepat justru memperpanjang penalti, jadi tunggu lama.
+                console.log(`[${sessionKey}] ⚠️ Ditahan WhatsApp (428). Menunda reconnect 2 menit...`);
+                delay = 120000;
             } else if (statusCode === 429) {
-                // 429: Rate Limited (Tahan 1 menit)
-                console.log(`[${phoneNumber}] ⚠️ Rate Limited (429). Menunda reconnect 1 menit...`);
+                console.log(`[${sessionKey}] ⚠️ Rate Limited (429). Menunda reconnect 1 menit...`);
                 delay = 60000;
             } else if (statusCode === 440) {
-                // 440: Connection Replaced (Tahan 30 detik)
-                console.log(`[${phoneNumber}] ⚠️ Connection Replaced (440). Menunda reconnect 30 detik...`);
+                console.log(`[${sessionKey}] ⚠️ Connection Replaced (440). Menunda reconnect 30 detik...`);
                 delay = 30000;
             }
 
-            // Pengecualian: Jika sedang dalam proses pairing, pertahankan koneksi
-            if (!isGateway && !sock.authState.creds.registered) {
-                console.log(`[${phoneNumber}] Koneksi terputus saat proses pairing. Menyambung ulang dalam ${delay/1000} detik...`);
-                setTimeout(() => createSession(phoneNumber, isGateway), delay);
+            // Sesi client per-nomor sudah tidak dipakai lagi (lihat catatan di
+            // messages.upsert): hanya bot utama yang hidup.
+            if (!isGateway) {
+                console.log(`[${sessionKey}] Sesi client tidak lagi digunakan. Tidak reconnect.`);
                 return;
             }
 
-            console.log(`[${phoneNumber}] Menyambung ulang dalam ${delay/1000} detik...`);
-            setTimeout(() => createSession(phoneNumber, isGateway), delay);
+            console.log(`[${sessionKey}] Menyambung ulang dalam ${delay/1000} detik...`);
+            setTimeout(() => createSession(sessionKey, isGateway), delay);
         } else if (connection === 'open') {
-            console.log(`[${phoneNumber}] 🚀 Terhubung ke WhatsApp!`);
+            console.log(`[${sessionKey}] 🚀 Terhubung ke WhatsApp!`);
             if (isGateway) {
                 console.log(`[Gateway] Bot JID: ${sock.user.id}`);
                 console.log(`[Gateway] Bot JID (normalized): ${jidNormalizedUser(sock.user.id)}`);
-            }
-            if (pairingTimeout) clearTimeout(pairingTimeout);
-            
-            if (!isGateway && !activeUsers.includes(phoneNumber)) {
-                activeUsers.push(phoneNumber);
-                saveActiveUsers(activeUsers);
-                
-                // Kirim pesan selamat datang ke client itu sendiri
-                setTimeout(async () => {
-                    const selfJid = jidNormalizedUser(sock.user.id);
-                    console.log(`[${phoneNumber}] Mengirim welcome message ke self: ${selfJid}`);
-                    try {
-                        await sock.sendMessage(selfJid, { text: "✅ **Perlindungan SENTINEL Diaktifkan.**\nSistem kini memantau grup dan obrolan Anda secara siluman. Peringatan akan dikirim ke chat ini.\nKetik */stopSentinel* ke Bot Gateway kapan saja untuk mematikan layanan." });
-                    } catch (err) {
-                        console.error(`[${phoneNumber}] Gagal kirim welcome:`, err.message);
-                    }
-                }, 2000);
             }
         }
     });
@@ -263,12 +259,12 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
             const statusName = statusMap[update.update?.status] || update.update?.status || 'UNKNOWN';
             
             if (update.update?.status) {
-                console.log(`[${phoneNumber}] 📨 Message ${update.key.id?.substring(0, 8)}... status: ${statusName} → ${update.key.remoteJid}`);
+                console.log(`[${sessionKey}] 📨 Message ${update.key.id?.substring(0, 8)}... status: ${statusName} → ${update.key.remoteJid}`);
             }
             
             // Log error jika ada
             if (update.update?.status === 0 || update.update?.messageStubType) {
-                console.warn(`[${phoneNumber}] ⚠️ Possible message error for ${update.key.id}:`, JSON.stringify(update.update));
+                console.warn(`[${sessionKey}] ⚠️ Possible message error for ${update.key.id}:`, JSON.stringify(update.update));
             }
         }
     });
@@ -310,124 +306,80 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
 
         // COMMAND HANDLING (HANYA GATEWAY)
         if (isGateway && text.trim().startsWith("/startSentinel")) {
-            const args = text.trim().split(/\s+/);
-            const explicitNumber = args[1];
-            
-            // Resolve reply JID — langsung gunakan sender JID asli (termasuk LID)
             const replyJid = getReplyJid(sock, msg);
-            console.log(`[Gateway] /startSentinel — sender_id: ${sender_id} | replyJid: ${replyJid} | explicitNumber: ${explicitNumber || 'none'}`);
-
-            // Untuk pairing code, nomor telepon HARUS diberikan secara eksplisit
-            // karena requestPairingCode() memerlukan nomor telepon asli, bukan LID
-            let clientNumber = explicitNumber;
-
-            // Jika sender bukan LID, coba ekstrak nomor dari JID sebagai fallback
-            if (!clientNumber && !sender_id.includes('@lid')) {
-                clientNumber = extractPhoneFromJid(sender_id);
-            }
-
-            // Jika masih tidak ada nomor (karena LID), minta user ketik manual
-            if (!clientNumber) {
-                console.log(`[Gateway] Sender menggunakan LID, memerlukan nomor eksplisit`);
-                try {
-                    await sock.sendMessage(replyJid, { 
-                        text: "⚠️ Akun Anda terdeteksi menggunakan fitur Privasi WhatsApp (LID).\nHarap ulangi dengan mengetik nomor Anda secara eksplisit.\n\nContoh: */startSentinel 628123456789*" 
-                    }, { quoted: msg });
-                } catch (sendErr) {
-                    console.error(`[Gateway] ❌ Gagal kirim LID notice:`, sendErr.message);
-                }
-                return;
-            }
-
-            clientNumber = clientNumber.replace(/\D/g, '');
-
-            // Validasi & auto-koreksi format nomor telepon
-            // requestPairingCode() memerlukan format E.164 tanpa + (contoh: 6281234567890)
-            if (clientNumber.startsWith('0')) {
-                // 08xxx → 628xxx (asumsi Indonesia)
-                clientNumber = '62' + clientNumber.substring(1);
-                console.log(`[Gateway] Auto-koreksi nomor: 0${clientNumber.substring(2)} → ${clientNumber}`);
-            }
-            if (clientNumber.length < 10 || clientNumber.length > 15) {
-                try {
-                    await sock.sendMessage(replyJid, { 
-                        text: `❌ Format nomor tidak valid: *${clientNumber}*\n\nNomor harus berformat internasional (10-15 digit).\nContoh: */startSentinel 6281234567890*` 
-                    }, { quoted: msg });
-                } catch (e) { console.error('[Gateway] Send error:', e.message); }
-                return;
-            }
-            console.log(`[Gateway] Nomor tervalidasi: ${clientNumber}`);
-
-            if (sessions[clientNumber]) {
-                if (activeUsers.includes(clientNumber)) {
-                    try {
-                        await sock.sendMessage(replyJid, { text: "⚠️ Nomor Anda sudah terdaftar dan layanan sedang aktif." }, { quoted: msg });
-                    } catch (e) { console.error('[Gateway] Send error:', e.message); }
-                } else {
-                    try {
-                        await sock.sendMessage(replyJid, { text: "⚠️ Nomor Anda sedang dalam proses pairing. Silakan masukkan kode yang diberikan sebelumnya, atau tunggu 3 menit hingga sesi kadaluarsa sebelum mencoba lagi." }, { quoted: msg });
-                    } catch (e) { console.error('[Gateway] Send error:', e.message); }
-                }
-                return;
-            }
+            console.log(`[Gateway] /startSentinel dari ${sender_id} | replyJid: ${replyJid}`);
 
             try {
-                await sock.sendMessage(replyJid, { text: `⏳ *Membuat Sesi Sentinel...*\n\nMohon tunggu beberapa detik, kami sedang membuat kode tautan (Pairing Code) 8-digit untuk nomor ${clientNumber}.` }, { quoted: msg });
-                console.log(`[Gateway] ✅ "Membuat sesi" message sent to ${replyJid}`);
-            } catch (sendErr) {
-                console.error(`[Gateway] ❌ Gagal kirim "Membuat sesi":`, sendErr.message);
+                // QR dari handshake terakhir masih valid selama belum hangus.
+                let qr = lastGatewayQr;
+                if (!qr) {
+                    // Socket sudah terhubung lama & QR lama sudah hilang: minta QR baru.
+                    // Hanya aman dilakukan saat tidak ada sesi client yang bergantung.
+                    console.log(`[Gateway] QR lama tidak tersedia, menunggu QR baru dari server...`);
+                    pendingLinks.set(replyJid, { at: Date.now(), quoted: msg });
+                    sock.ws.close(); // memicu reconnect 515 → handshake baru → QR baru
+                    return;
+                }
+
+                await sendLinkQrTo(sock, replyJid, qr, msg);
+            } catch (err) {
+                console.error(`[Gateway] ❌ Gagal kirim QR tautan:`, err.message);
+                try {
+                    await sock.sendMessage(replyJid, {
+                        text: '❌ Gagal membuat QR tautan. Coba lagi sebentar lagi atau hubungi admin.'
+                    }, { quoted: msg });
+                } catch (sendErr) {
+                    console.error(`[Gateway] Gagal kirim error notice:`, sendErr.message);
+                }
             }
-            
-            // Spawn new session using replyJid (bisa LID atau PN) untuk komunikasi balik
-            createSession(clientNumber, false, replyJid, sock, msg);
             return;
         }
 
         if (isGateway && text.trim().startsWith("/stopSentinel")) {
-            const args = text.trim().split(/\s+/);
-            const explicitNumber = args[1];
-            
             const replyJid = getReplyJid(sock, msg);
 
-            let clientNumber = explicitNumber;
-            if (!clientNumber && !sender_id.includes('@lid')) {
-                clientNumber = extractPhoneFromJid(sender_id);
-            }
+            // Bot utama menautkan SEMUA nomor client, jadi /stopSentinel bernomor
+            // menghapus nomor itu; tanpa nomor berarti hentikan seluruh layanan.
+            const args = text.trim().split(/\s+/);
+            const explicitNumber = args[1] ? args[1].replace(/\D/g, '') : null;
 
-            if (!clientNumber) {
+            if (explicitNumber) {
+                activeUsers = activeUsers.filter(id => id !== explicitNumber);
+                saveActiveUsers(activeUsers);
+                sessions[explicitNumber]?.sock?.ev?.removeAllListeners('creds.update');
+                delete sessions[explicitNumber];
+
                 try {
-                    await sock.sendMessage(replyJid, { 
-                        text: "⚠️ Akun Anda terdeteksi menggunakan fitur Privasi WhatsApp (LID).\nHarap ulangi dengan mengetik nomor Anda secara eksplisit.\n\nContoh: */stopSentinel 628123456789*" 
+                    await sock.sendMessage(replyJid, {
+                        text: `❌ *Perlindungan SENTINEL Dinonaktifkan untuk ${explicitNumber}.*`
                     }, { quoted: msg });
                 } catch (e) { console.error('[Gateway] Send error:', e.message); }
                 return;
             }
 
-            clientNumber = clientNumber.replace(/\D/g, '');
-            
-            if (sessions[clientNumber]) {
-                sessions[clientNumber].sock.ev.removeAllListeners('creds.update');
-                sessions[clientNumber].sock.logout();
-                delete sessions[clientNumber];
-                setTimeout(() => {
-                    const cleanupPath = path.join(__dirname, `auth_info_baileys_${clientNumber}`);
-                    if (fs.existsSync(cleanupPath)) {
-                        fs.rmSync(cleanupPath, { recursive: true, force: true });
-                    }
-                }, 2000);
-            }
-            
-            activeUsers = activeUsers.filter(id => id !== clientNumber);
+            // Tanpa nomor: cabut SEMUA device tertaut dengan logout().
+            console.log(`[Gateway] /stopSentinel tanpa nomor — mencabut semua device tertaut.`);
+            activeUsers = [];
             saveActiveUsers(activeUsers);
-            
+            pendingLinks.clear();
+
             try {
-                await sock.sendMessage(replyJid, { text: "❌ **Perlindungan SENTINEL Dinonaktifkan.**\nSesi tertaut Anda telah dihapus dari server." }, { quoted: msg });
+                await sock.sendMessage(replyJid, {
+                    text: '❌ *Perlindungan SENTINEL Dinonaktifkan.*\nSesi bot utama dicabut. Ketik /startSentinel untuk menautkan ulang.'
+                }, { quoted: msg });
             } catch (e) { console.error('[Gateway] Send error:', e.message); }
+
+            setTimeout(() => {
+                try { sock.logout(); } catch (e) { console.error('[Gateway] logout error:', e.message); }
+            }, 1500);
             return;
         }
 
-        // THREAT DETECTION (HANYA CLIENT, GATEWAY TIDAK MEMANTAU CHAT)
-        if (!isGateway) {
+        // THREAT DETECTION. Client tidak lagi punya socket sendiri, jadi bot utama
+        // yang memantau SEMUA chat yang masuk ke nomornya, bukan cuma self-chat.
+        // Nomor yang dilaporkan adalah nomor client tertaut (dari activeUsers),
+        // supaya Sentinel Core bisa merutekan alert ke pemilik yang benar.
+        {
             let urls = extractUrls(text);
             let file_path = null;
 
@@ -441,7 +393,7 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
                     file_path = path.join(__dirname, '..', fileName);
                     fs.writeFileSync(file_path, buffer);
                 } catch (err) {
-                    console.error(`[${phoneNumber}] Gagal mendownload file:`, err.message);
+                    console.error(`[${sessionKey}] Gagal mendownload file:`, err.message);
                 }
             }
 
@@ -450,7 +402,7 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
                     const actualSenderJid = msg.key.participant || sender_id;
                     const contactName = contactsMap[actualSenderJid];
                     let senderName = contactName || msg.pushName || "User Tidak Diketahui";
-                    
+
                     let groupName = "Private Chat";
                     if (sender_id.endsWith('@g.us')) {
                         try {
@@ -462,35 +414,40 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
                         }
                     }
 
-                    console.log(`[${phoneNumber}] Terdeteksi link/file dari: ${senderName}`);
+                    // Laporan ditandai ke tiap client tertaut agar alert sampai ke mereka.
+                    const reportTargets = activeUsers.length > 0 ? activeUsers : [null];
 
-                    await axios.post(SENTINEL_API_URL, {
-                        sender_id: phoneNumber, // Laporan ditujukan ke client ini
-                        platform: "whatsapp",
-                        urls: urls,
-                        file_path: file_path,
-                        original_sender: senderName,
-                        original_message: text
-                    }, { headers: { 'X-API-Key': CORE_API_KEY } });
+                    console.log(`[${sessionKey}] Terdeteksi link/file dari: ${senderName}`);
+
+                    for (const target of reportTargets) {
+                        await axios.post(SENTINEL_API_URL, {
+                            sender_id: target, // null = pengirim tidak dikenal, biar Core yang putuskan
+                            platform: "whatsapp",
+                            urls: urls,
+                            file_path: file_path,
+                            original_sender: senderName,
+                            original_message: text
+                        }, { headers: { 'X-API-Key': CORE_API_KEY } });
+                    }
 
                 } catch (err) {
-                    console.error(`[${phoneNumber}] Error post ke Sentinel Core:`, err.message);
+                    console.error(`[${sessionKey}] Error post ke Sentinel Core:`, err.message);
                 }
             } else if (text.trim()) {
-                // [P3] Obrolan Interaktif Khusus WhatsApp
+                // [P3] Obrolan Interaktif — HANYA untuk pesan yang bot kirim sendiri
+                // (Self-Chat), supaya percakapan pribadi client tidak ikut dikirim ke AI.
                 const selfJid = jidNormalizedUser(sock.user.id);
-                // Hanya kirim ke AI jika pesan diketik oleh user (fromMe) di "Self-Chat" (pesan ke diri sendiri)
                 if (isFromMe && sender_id === selfJid) {
                     try {
-                        console.log(`[${phoneNumber}] Teks biasa terdeteksi di Self-Chat, mengirim ke AI Interaktif...`);
+                        console.log(`[${sessionKey}] Teks biasa terdeteksi di Self-Chat, mengirim ke AI Interaktif...`);
                         await axios.post("http://127.0.0.1:8000/webhook/chat", {
-                            sender_id: phoneNumber,
+                            sender_id: activeUsers[0] || selfJid,
                             platform: "whatsapp",
                             message: text,
                             msg_id: msg.key.id
                         }, { headers: { 'X-API-Key': CORE_API_KEY } });
                     } catch (err) {
-                        console.error(`[${phoneNumber}] Error post chat interaktif:`, err.message);
+                        console.error(`[${sessionKey}] Error post chat interaktif:`, err.message);
                     }
                 }
             }
@@ -499,31 +456,33 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
 }
 
 // 3. API Webhook dari Sentinel Core
+// Hanya satu socket (bot utama), jadi `number` di sini adalah nomor client
+// yang jadi tujuan alert — bot mengirimnya dari nomornya sendiri.
 app.post('/api/send-message', authenticateApiKey, async (req, res) => {
     const { number, message } = req.body;
-    
+
     if (!message || !number) {
         return res.status(400).send({ error: "Parameter 'number' dan 'message' wajib diisi" });
     }
 
     try {
-        const session = sessions[number];
-        if (!session) {
-            console.log(`[Gateway] Sesi untuk ${number} tidak ditemukan.`);
-            return res.status(404).send({ error: "Session not found" });
+        const session = sessions[GATEWAY_KEY];
+        if (!session?.sock?.user?.id) {
+            console.log(`[Gateway] Bot utama belum terhubung, pesan untuk ${number} dibatalkan.`);
+            return res.status(503).send({ error: "Gateway belum terhubung ke WhatsApp" });
         }
 
-        // Kirim ke self-chat milik client tersebut
-        const selfJid = jidNormalizedUser(session.sock.user.id);
-        console.log(`[API] Mengirim pesan ke self-chat: ${selfJid} untuk user ${number}`);
-        const sentMsg = await session.sock.sendMessage(selfJid, { text: message });
-        
+        // Kirim ke self-chat nomor client. Kalau `number` bukan JID, bentuk JID-nya.
+        const targetJid = number.includes('@') ? number : `${number.replace(/\D/g, '')}@s.whatsapp.net`;
+        console.log(`[API] Mengirim pesan ke ${targetJid}`);
+        const sentMsg = await session.sock.sendMessage(targetJid, { text: message });
+
         // Cache untuk fix encryption retry bug
         if (sentMsg?.key?.id && sentMsg.message) {
             session.messageRetryCache.set(sentMsg.key.id, sentMsg.message);
         }
-        
-        console.log(`[API] ✅ Pesan terkirim ke ${selfJid}, msgId: ${sentMsg?.key?.id}`);
+
+        console.log(`[API] ✅ Pesan terkirim ke ${targetJid}, msgId: ${sentMsg?.key?.id}`);
         res.send({ status: "success" });
     } catch (err) {
         console.error("Gagal mengirim pesan via API:", err);
@@ -535,34 +494,30 @@ async function startServer() {
     console.log('================================================');
     console.log('  SENTINEL THREAT GATEWAY - WhatsApp Module');
     console.log('================================================');
-    
+
     const baileys = await import('@whiskeysockets/baileys');
     makeWASocket = baileys.default;
     useMultiFileAuthState = baileys.useMultiFileAuthState;
     downloadContentFromMessage = baileys.downloadContentFromMessage;
     jidNormalizedUser = baileys.jidNormalizedUser;
-    
-    // isLidUser mungkin tersedia di v7, fallback jika tidak
-    isLidUser = baileys.isLidUser || ((jid) => jid?.includes('@lid'));
     Browsers = baileys.Browsers;
-    
+    BROWSER_IDENTITY = Browsers.windows('Desktop');
+
     console.log(`[Init] Baileys loaded successfully`);
     console.log(`[Init] Available exports: ${Object.keys(baileys).filter(k => typeof baileys[k] === 'function').slice(0, 15).join(', ')}...`);
 
-    // 1. Jalankan Gateway Utama
-    createSession('gateway', true);
-
-    // 2. Jalankan Sesi Client yang Sudah Ada
-    loadActiveUsers();
-    for (const clientNumber of activeUsers) {
-        if (fs.existsSync(path.join(__dirname, `auth_info_baileys_${clientNumber}`))) {
-            createSession(clientNumber, false);
-        }
+    // Hanya bot utama yang berjalan. Client tidak lagi dijalankan sebagai sesi
+    // Baileys terpisah — mereka menautkan nomornya ke bot utama.
+    const gatewayFolder = path.join(__dirname, 'auth_info_baileys');
+    if (!fs.existsSync(path.join(gatewayFolder, 'creds.json'))) {
+        console.log('[Init] ⚠️  Bot utama belum tertaut.');
+        console.log('[Init] Scan QR yang tampil di chat client (/startSentinel) untuk menautkan.');
     }
+    createSession(GATEWAY_KEY, true);
 
     const PORT = 3000;
     app.listen(PORT, () => {
-        console.log(`Multi-Session WA Gateway berjalan di port ${PORT}`);
+        console.log(`WA Gateway (bot utama) berjalan di port ${PORT}`);
     });
 }
 

@@ -125,7 +125,52 @@ python scripts/test_micro_scripts.py
 
 ---
 
-## 7. Struktur Direktori
+## 7. WhatsApp Gateway (`wa_gateway/`)
+
+Gateway WhatsApp memakai satu nomor sebagai **Bot Utama**. Nomor client lain
+menautkan HP-nya ke bot utama ini supaya chat mereka ikut dipantau.
+
+### Cara kerja penautan
+
+WhatsApp hanya mengizinkan **HP utama** (device primary) untuk menautkan device
+baru. Device yang ditautkan lewat QR **tidak bisa** menautkan device lain, dan
+metode *Tautkan dengan Nomor Telepon* juga dibatasi satu linked device per nomor
+sumber. Karena itu sistem ini **membalik arahnya**: HP client yang memindai QR,
+bukan sebaliknya.
+
+1. Client kirim `/startSentinel` ke nomor Bot Utama.
+2. Bot membalas dengan **gambar QR** (berlaku 3 menit).
+3. Client buka *WhatsApp → Setelan → Perangkat Tertaut → Tautkan Perangkat*,
+   lalu pindai QR tersebut.
+4. Sesi aktif; nomor client tercatat di `wa_gateway/wa_active_users.json`.
+
+| Perintah | Efek |
+|---|---|
+| `/startSentinel` | Kirim QR tautan ke pengirim |
+| `/stopSentinel <nomor>` | Hapus satu nomor dari daftar pantau |
+| `/stopSentinel` | Cabut semua device tertaut (`logout()`) |
+
+### Menjalankan
+
+```bash
+cd wa_gateway
+npm install
+node index.js          # dev
+pm2 start ../ecosystem.config.js --only sentinel-wa-bot   # produksi
+```
+
+> ⚠️ Jalankan **satu instance saja**. Dua proses yang memegang folder
+> `auth_info_baileys` yang sama akan saling menendang koneksi (status 440) dan
+> bisa merusak `creds.json`.
+
+### Endpoint internal
+
+`POST /api/send-message` (butuh header `X-API-Key`) — dipakai Sentinel Core untuk
+mengirim alert ke nomor client. Body: `{ "number": "62812...", "message": "..." }`.
+
+---
+
+## 8. Struktur Direktori
 
 ```text
 sentinel-threat-gateway/
@@ -142,8 +187,13 @@ sentinel-threat-gateway/
 │   ├── dummy_payloads.json                    # Dataset 4 skenario ancaman untuk simulasi
 │   ├── mock_server.py                         # HTTP Mock Server lokal
 │   └── SENTINEL_Postman_Collection.json       # Koleksi pengujian siap impor di Postman
+├── wa_gateway/
+│   ├── index.js                               # Bot Utama WhatsApp (Baileys): QR linking & monitoring
+│   ├── package.json                           # Dependensi Node.js gateway
+│   └── wa_active_users.json                   # Daftar nomor client tertaut (runtime)
 ├── .env.example                               # Template konfigurasi environment variable
 ├── .gitignore                                 # Konfigurasi pengabaian file Git
+├── ecosystem.config.js                        # Konfigurasi proses PM2 (FastAPI + WA bot)
 ├── LICENSE                                    # Lisensi MIT
 ├── README.md                                  # Dokumentasi utama proyek
 └── requirements.txt                           # Daftar dependensi Python
@@ -151,6 +201,6 @@ sentinel-threat-gateway/
 
 ---
 
-## 8. Lisensi
+## 9. Lisensi
 
 Proyek ini dilisensikan di bawah lisensi MIT. Lihat file [LICENSE](LICENSE) untuk informasi lebih lanjut.
