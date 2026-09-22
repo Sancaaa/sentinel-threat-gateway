@@ -183,9 +183,10 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
 
         if (connection === 'close') {
             const statusCode = update.lastDisconnect?.error?.output?.statusCode;
-            const isLoggedOut = statusCode === 401; // 401 adalah LoggedOut
-
-            if (isLoggedOut) {
+            console.log(`[${phoneNumber}] Koneksi terputus. Status Code: ${statusCode || 'unknown'}`);
+            
+            // 1. Jika Logged Out (401), JANGAN Reconnect. Hapus kredensial.
+            if (statusCode === 401) {
                 console.log(`[${phoneNumber}] Sesi LoggedOut (401). Menghapus kredensial.`);
                 sock.ev.removeAllListeners('creds.update');
                 delete sessions[phoneNumber];
@@ -196,16 +197,37 @@ async function createSession(phoneNumber, isGateway = false, replyJid = null, pa
                 return;
             }
 
-            // Jika ini client yang SEDANG PROSES PAIRING (belum teregistrasi)
-            if (!isGateway && !sock.authState.creds.registered) {
-                console.log(`[${phoneNumber}] Koneksi terputus saat proses pairing (Status: ${statusCode}). Menyambung ulang agar sesi pairing tetap hidup...`);
-                // Reconnect diizinkan. Jika user tidak input kode, pairingTimeout (3 menit) yang akan menghapusnya.
-                setTimeout(() => createSession(phoneNumber, isGateway), 5000);
+            // 2. Jika Akses Ditolak/Banned (403), JANGAN Reconnect.
+            if (statusCode === 403) {
+                console.log(`[${phoneNumber}] 🚨 AKSES DITOLAK (403). Nomor mungkin dibatasi. Menghentikan auto-reconnect untuk mencegah BANNED permanen.`);
                 return;
             }
 
-            console.log(`[${phoneNumber}] Koneksi terputus, menyambung ulang...`);
-            setTimeout(() => createSession(phoneNumber, isGateway), 5000);
+            // 3. Smart Backoff (Mencegah Spam / Infinite Reconnect Loop)
+            let delay = 5000; // Default 5 detik
+            
+            if (statusCode === 515) {
+                // 515: Restart Required (Aman, minta reconnect instan)
+                delay = 2000;
+            } else if (statusCode === 429) {
+                // 429: Rate Limited (Tahan 1 menit)
+                console.log(`[${phoneNumber}] ⚠️ Rate Limited (429). Menunda reconnect 1 menit...`);
+                delay = 60000;
+            } else if (statusCode === 440) {
+                // 440: Connection Replaced (Tahan 30 detik)
+                console.log(`[${phoneNumber}] ⚠️ Connection Replaced (440). Menunda reconnect 30 detik...`);
+                delay = 30000;
+            }
+
+            // Pengecualian: Jika sedang dalam proses pairing, pertahankan koneksi
+            if (!isGateway && !sock.authState.creds.registered) {
+                console.log(`[${phoneNumber}] Koneksi terputus saat proses pairing. Menyambung ulang dalam ${delay/1000} detik...`);
+                setTimeout(() => createSession(phoneNumber, isGateway), delay);
+                return;
+            }
+
+            console.log(`[${phoneNumber}] Menyambung ulang dalam ${delay/1000} detik...`);
+            setTimeout(() => createSession(phoneNumber, isGateway), delay);
         } else if (connection === 'open') {
             console.log(`[${phoneNumber}] 🚀 Terhubung ke WhatsApp!`);
             if (isGateway) {
