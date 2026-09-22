@@ -5,6 +5,7 @@ const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
 const qrcode = require('qrcode');
+const qrcodeTerminal = require('qrcode-terminal');
 const NodeCache = require('node-cache');
 
 let makeWASocket, useMultiFileAuthState, downloadContentFromMessage, jidNormalizedUser, Browsers;
@@ -189,8 +190,23 @@ async function createSession(sessionKey, isGateway = false) {
         // lewat kode 8 karakter — hanya HP primary yang berhak. Karena itu QR yang
         // diterbitkan di sini adalah QR untuk bot utama; HP client yang memindainya.
         if (qr && isGateway) {
-            console.log('[GATEWAY] 🔑 QR pairing diterbitkan. Kirim ke client yang meminta /startSentinel.');
             lastGatewayQr = qr;
+
+            // Bot utama belum punya creds.me = belum pernah login. Dalam keadaan ini
+            // ia belum bisa mengirim pesan apa pun, jadi QR TIDAK mungkin dikirim
+            // lewat chat. Cetak ke terminal supaya bisa dipindai langsung dari
+            // `pm2 logs` — inilah jalur login pertama bot utama.
+            const notLoggedIn = !sock.authState?.creds?.me?.id;
+            if (notLoggedIn) {
+                console.log('\n[GATEWAY] 🔑 BOT UTAMA BELUM TERTAUT — pindai QR di bawah ini.');
+                console.log('[GATEWAY] WhatsApp di HP nomor bot utama → Setelan → Perangkat Tertaut → Tautkan Perangkat\n');
+                qrcodeTerminal.generate(qr, { small: true });
+                console.log('\n[GATEWAY] ⏳ QR ini berganti otomatis. Biarkan terminal tetap terbuka.\n');
+                return;
+            }
+
+            // Bot utama sudah login: QR ini untuk client yang menunggu /startSentinel.
+            console.log('[GATEWAY] 🔑 QR tautan diterbitkan untuk permintaan client.');
             flushPendingLinks(qr);
         }
 
@@ -511,7 +527,8 @@ async function startServer() {
     const gatewayFolder = path.join(__dirname, 'auth_info_baileys');
     if (!fs.existsSync(path.join(gatewayFolder, 'creds.json'))) {
         console.log('[Init] ⚠️  Bot utama belum tertaut.');
-        console.log('[Init] Scan QR yang tampil di chat client (/startSentinel) untuk menautkan.');
+        console.log('[Init] QR login akan dicetak di terminal ini saat koneksi WhatsApp berhasil.');
+        console.log('[Init] Pindai dengan HP nomor bot utama → Perangkat Tertaut → Tautkan Perangkat.');
     }
     createSession(GATEWAY_KEY, true);
 

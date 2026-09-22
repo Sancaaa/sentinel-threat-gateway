@@ -150,6 +150,26 @@ bukan sebaliknya.
 | `/stopSentinel <nomor>` | Hapus satu nomor dari daftar pantau |
 | `/stopSentinel` | Cabut semua device tertaut (`logout()`) |
 
+### Menautkan Bot Utama (login pertama)
+
+Bot utama **belum bisa mengirim pesan apa pun** sebelum ia sendiri tertaut, jadi
+QR login-nya tidak mungkin dikirim lewat chat. QR dicetak sebagai teks di terminal:
+
+```bash
+pm2 logs sentinel-wa-bot
+# atau jalankan langsung: node index.js
+```
+
+Cari blok `🔑 BOT UTAMA BELUM TERTAUT`, lalu pindai QR-nya dari HP **nomor bot
+utama** (*Setelan → Perangkat Tertaut → Tautkan Perangkat*). QR berganti otomatis,
+jadi biarkan terminal tetap terbuka sampai muncul `🚀 Terhubung ke WhatsApp!`.
+
+Setelah bot utama tertaut, barulah fitur `/startSentinel` untuk client bisa jalan.
+
+> Kalau log berhenti di `Status Code: 428`, WhatsApp sedang menahan koneksi
+> (cooldown anti-spam untuk device/IP baru). Tunggu beberapa menit dan **jangan**
+> restart berulang — itu justru memperpanjang penalti.
+
 ### Menjalankan
 
 ```bash
