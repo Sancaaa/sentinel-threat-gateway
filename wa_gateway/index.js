@@ -4,7 +4,6 @@ const pino = require("pino");
 const axios = require("axios");
 const fs = require("fs");
 const path = require("path");
-const qrcode = require("qrcode");
 const qrcodeTerminal = require("qrcode-terminal");
 const NodeCache = require("node-cache");
 
@@ -39,22 +38,64 @@ loadActiveUsers();
 
 const sessions = {}; // Map sessionKey -> { sock, contactsMap, messageRetryCache }
 
-// Identitas browser/device yang dilaporkan ke WhatsApp. Diisi di startServer()
-// setelah modul Baileys (ESM) selesai dimuat — 'Windows'/'Desktop' membuat
-// WhatsApp mengenali ini sebagai WhatsApp Desktop, bukan browser web biasa.
-// Identitas browser/device yang dilaporkan ke WhatsApp. Nilai akhir diisi di
-// startServer() setelah modul Baileys (ESM) dimuat — 'Windows'/'Desktop' membuat
-// WhatsApp mengenali ini sebagai WhatsApp Desktop, bukan browser web biasa.
-let BROWSER_IDENTITY = ["Windows", "Desktop", "10.0.22631"];
+// Identitas browser/device yang dilaporkan ke WhatsApp.
+//
+// Dua konsumen memakai array ini dengan cara BERBEDA, dan itu sebabnya nilainya
+// harus "Chrome":
+//
+// 1. QR / registrasi — `getPlatformType(browser)` (Utils/validate-connection.js)
+//    meng-uppercase elemen kedua lalu mencarinya di enum DeviceProps.PlatformType.
+//    "Chrome" -> 1 (CHROME), "Desktop" -> 7 (DESKTOP). Identitas CHROME inilah
+//    yang terbukti bisa connect; `Browsers.windows('Desktop')` (commit 0d0cc23)
+//    menghasilkan platformType 7 dan koneksi ditutup ~320ms setelah registrasi.
+//
+// 2. Pairing code — `requestPairingCode` mengirim `companion_platform_display`
+//    = `${browser[1]} (${browser[0]})` (socket.js:642) dan
+//    `getCompanionPlatformId(browser)` dari BROWSER_TO_COMPANION_WEB_CLIENT,
+//    yang HANYA mengenali Chrome/Edge/Firefox/IE/Opera/Safari.
+//
+// "UWP" BUKAN jalur yang valid untuk keduanya: ia bukan kunci di map companion
+// (jatuh ke OTHER_WEB_CLIENT = 9) dan bukan nama di enum PlatformType. Jangan
+// dikembalikan. Nilai "Chrome"/"Windows" menghasilkan "Chrome (Windows)" dengan
+// platform id 1 — nilai yang terukur diterima server pada jalur kode.
+let BROWSER_IDENTITY = ["Windows", "Chrome", "10.0.22631"];
+let getCompanionWebClientType = null; // diisi dari modul Baileys (ESM) di startServer()
 const GATEWAY_KEY = "gateway";
-const LINK_REQUEST_TTL_MS = 3 * 60 * 1000; // QR dianggap kadaluarsa setelah 3 menit
-
-// Permintaan linking yang sedang menunggu scan QR: replyJid -> { at, quoted }
-const pendingLinks = new Map();
 
 /** Ekstrak status code disconnect dari Boom/Error Baileys dalam berbagai bentuk. */
 function getStatusCode(err) {
   return err?.output?.statusCode ?? err?.statusCode ?? err?.data?.code ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// Logging
+// ---------------------------------------------------------------------------
+
+// Level log Baileys: 'debug' | 'info' | 'warn' | 'error'. Naikkan lewat
+// WA_LOG_LEVEL=debug saat menelusuri masalah pairing — tanpa ini seluruh
+// diagnostik handshake dari Baileys dibuang oleh pino dan log jadi buta.
+const WA_LOG_LEVEL = process.env.WA_LOG_LEVEL || "info";
+
+const ts = () => new Date().toISOString().slice(11, 23); // HH:MM:SS.mmm
+
+/** Log terstruktur untuk alur pairing/QR — satu baris, mudah di-grep. */
+function logPair(event, fields = {}) {
+  const parts = Object.entries(fields)
+    .filter(([, v]) => v !== undefined && v !== null && v !== "")
+    .map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : v}`);
+  console.log(`[PAIR ${ts()}] ${event}${parts.length ? " | " + parts.join(" | ") : ""}`);
+}
+
+/**
+ * Logger untuk Baileys. Pino tidak boleh di-spread (metode internalnya hilang),
+ * jadi kita pakai pino langsung dan menambahkan tag sesi lewat opsi `base`.
+ *
+ * Catatan: level 'silent' pada sesi client membuat SELURUH diagnostik handshake
+ * hilang — itulah sebabnya kegagalan pairing sebelumnya tidak meninggalkan jejak
+ * apa pun di log.
+ */
+function makeBaileysLogger(sessionKey, level) {
+  return pino({ level, base: { mod: "baileys", sess: sessionKey } });
 }
 
 /**
@@ -95,79 +136,12 @@ async function resolveWaVersion() {
 }
 
 /**
- * QR terakhir dari handshake gateway. QR dari handshake sebelumnya masih bisa
- * dipakai selama belum hangus, jadi /startSentinel saat socket sudah terhubung
- * tidak perlu memutus koneksi bot dan membuat semua client lain reconnect.
+ * QR terakhir dari handshake gateway. Dipakai HANYA untuk login pertama bot
+ * utama (dicetak ke terminal). QR ini tidak pernah dikirim ke client: satu QR
+ * hanya berlaku untuk satu slot device, dan slot itu sudah dipakai bot utama
+ * saat login.
  */
 let lastGatewayQr = null;
-
-const QR_CAPTION =
-  "🔗 *TAUTKAN SENTINEL KE WHATSAPP ANDA*\n\n" +
-  "Buka aplikasi WhatsApp di HP nomor yang ingin dilindungi:\n" +
-  "1️⃣ Ketuk *Setelan* → *Perangkat Tertaut*\n" +
-  "2️⃣ Ketuk *Tautkan Perangkat*\n" +
-  "3️⃣ Arahkan kamera ke QR di atas\n\n" +
-  "⚠️ QR ini hangus dalam 3 menit.\n" +
-  "_(Kalau sudah hangus, ketik /startSentinel lagi untuk minta QR baru)_";
-
-/** Kirim string QR sebagai gambar ke satu JID. */
-async function sendLinkQrTo(sock, replyJid, qrString, quoted) {
-  console.log(`[Gateway] Mengirim QR tautan ke JID: ${replyJid}`);
-  const imageBuffer = await qrcode.toBuffer(qrString, {
-    width: 512,
-    margin: 2,
-  });
-  const sentMsg = await sock.sendMessage(
-    replyJid,
-    {
-      image: imageBuffer,
-      mimetype: "image/png",
-      caption: QR_CAPTION,
-    },
-    quoted ? { quoted } : {},
-  );
-
-  if (sentMsg?.key?.id && sentMsg.message && sessions[GATEWAY_KEY]) {
-    sessions[GATEWAY_KEY].messageRetryCache.set(
-      sentMsg.key.id,
-      sentMsg.message,
-    );
-  }
-  return sentMsg;
-}
-
-/**
- * Distribusikan QR baru ke semua pengirim yang menunggu di pendingLinks.
- * Dipanggil dari connection.update saat QR baru terbit.
- */
-async function flushPendingLinks(qr) {
-  const gatewaySock = sessions[GATEWAY_KEY]?.sock;
-  if (!gatewaySock || !qr) return;
-
-  const now = Date.now();
-  for (const [replyJid, req] of pendingLinks.entries()) {
-    pendingLinks.delete(replyJid);
-    if (now - req.at > LINK_REQUEST_TTL_MS) {
-      try {
-        await gatewaySock.sendMessage(
-          replyJid,
-          {
-            text: "⏳ *Waktu Habis*\n\nPermintaan QR tautan sudah kadaluarsa. Ketik */startSentinel* untuk mencoba lagi.",
-          },
-          req.quoted ? { quoted: req.quoted } : {},
-        );
-      } catch (e) {
-        console.error("[Gateway] Gagal kirim timeout notice:", e.message);
-      }
-      continue;
-    }
-    try {
-      await sendLinkQrTo(gatewaySock, replyJid, qr, req.quoted);
-    } catch (err) {
-      console.error(`[Gateway] ❌ Gagal kirim QR ke ${replyJid}:`, err.message);
-    }
-  }
-}
 
 const authenticateApiKey = (req, res, next) => {
   const apiKey = req.headers["x-api-key"];
@@ -195,12 +169,237 @@ function getReplyJid(sock, msg) {
   return msg.key.remoteJid;
 }
 
+// ---------------------------------------------------------------------------
+// Penautan client
+// ---------------------------------------------------------------------------
+//
+// Kenapa sesi terpisah: kode 8 karakter maupun QR harus diterbitkan dari sesi
+// yang MEMANG milik nomor itu. requestPairingCode(nomor) membangun creds.me dari
+// argumennya dan mengirim `link_code_companion_reg` lewat socket pemanggil —
+// kalau socket itu milik nomor lain, server menolak. Karena itu tiap nomor
+// client mendapat sesi Baileys-nya sendiri.
+//
+// Sesi gateway hanya bertugas mengirim kode/QR ke user, bukan menerbitkan
+// kredensial atas nama nomor lain.
+
+const PAIRING_TIMEOUT_MS = 3 * 60 * 1000; // kode/QR dianggap gagal setelah 3 menit
+
+/** Penautan yang sedang berjalan: nomor -> { replyJid, quoted, timer, mode, code } */
+const pairingJobs = new Map();
+
+// id iq `link_code_companion_reg` -> { number }. Diisi tepat sebelum
+// requestPairingCode() dipanggil, dibaca (dan dihapus) oleh hook "CB:iq,,".
+// Hanya untuk diagnostik: apakah server MENERIMA companion_hello atau menolaknya.
+const awaitingCompanionReg = new Map();
+
+/** Normalisasi nomor telepon jadi digit saja (mis. "+62 812-345" -> "62812..."). */
+function normalizePhoneNumber(raw) {
+  if (!raw) return null;
+  const digits = String(raw).replace(/\D/g, "");
+  // Buang awalan 0 gaya lokal Indonesia: 0812... -> 62812...
+  const normalized = digits.startsWith("0") ? `62${digits.slice(1)}` : digits;
+  // Nomor WA minimal 8 digit, maksimal 15 (E.164).
+  if (normalized.length < 8 || normalized.length > 15) return null;
+  return normalized;
+}
+
+/** Kirim pesan teks lewat gateway, dengan fallback error yang tidak melempar. */
+async function sendGatewayText(text, quoted, context) {
+  const gatewaySock = sessions[GATEWAY_KEY]?.sock;
+  if (!gatewaySock) {
+    console.error(`[Gateway] ❌ Tidak bisa kirim "${context}": socket gateway tidak ada.`);
+    return null;
+  }
+  try {
+    return await gatewaySock.sendMessage(
+      text.jid,
+      { text: text.body },
+      quoted ? { quoted } : {},
+    );
+  } catch (err) {
+    console.error(`[Gateway] ❌ Gagal kirim "${context}": ${err.message}`);
+    return null;
+  }
+}
+
 /**
- * Buat socket Baileys. Sekarang hanya satu sesi yang berjalan: bot utama
- * (gateway). Sesi client per-nomor sudah tidak dipakai karena penautan
- * dilakukan lewat QR, bukan kode 8 karakter.
+ * Batalkan penautan yang sedang berjalan untuk sebuah nomor: bersihkan timer,
+ * tutup socket-nya, dan hapus folder auth supaya tidak menumpuk.
  */
-async function createSession(sessionKey, isGateway = false) {
+function cancelPairing(number, reason) {
+  const job = pairingJobs.get(number);
+  if (job) {
+    clearTimeout(job.timer);
+    pairingJobs.delete(number);
+    if (reason) logPair("pairing:cancel", { number, reason });
+  }
+
+  const existing = sessions[number];
+  if (existing?.sock) {
+    try {
+      existing.sock.ev.removeAllListeners("connection.update");
+      existing.sock.ev.removeAllListeners("creds.update");
+      existing.sock.ev.removeAllListeners("messages.upsert");
+      existing.sock.end(new Error("Pairing cancelled"));
+    } catch (e) {}
+    delete sessions[number];
+  }
+
+  // Folder auth sesi client yang belum selesai dipakai: hapus agar tidak
+  // menumpuk kredensial gagal (nomor salah ketik, pairing timeout, dsb).
+  const folderPath = path.join(__dirname, `auth_info_baileys_${number}`);
+  setTimeout(() => {
+    if (fs.existsSync(folderPath)) {
+      fs.rmSync(folderPath, { recursive: true, force: true });
+      logPair("pairing:cleanup", { number });
+    }
+  }, 1500);
+}
+
+/**
+ * Dipanggil saat user tidak menyelesaikan penautan dalam batas waktu.
+ * Kemungkinan penyebab tersering: nomor salah ketik, sehingga kode yang terbit
+ * tidak pernah cocok dengan HP yang memasukkannya.
+ */
+async function onPairingTimeout(number) {
+  const job = pairingJobs.get(number);
+  if (!job) return;
+
+  // Kalau server sudah mengirim pair-success, penautan SUDAH berhasil dan yang
+  // tersisa cuma reconnect. Jangan pernah batalkan sesi yang sudah tertaut
+  // hanya karena timer belum sempat dihentikan.
+  const paired = sessions[number]?.sock?.authState?.creds?.me?.id;
+  if (paired) {
+    logPair("pairing:timeout-ignored", { number, me: paired });
+    return;
+  }
+
+  logPair("pairing:timeout", { number });
+
+  await sendGatewayText(
+    {
+      jid: job.replyJid,
+      body:
+        `⏳ *Waktu Habis*\n\n` +
+        `Penautan untuk *${number}* tidak selesai dalam 3 menit, jadi kodenya ` +
+        `sudah hangus.\n\n` +
+        `Kemungkinan penyebabnya:\n` +
+        `• Nomor *${number}* salah ketik\n` +
+        `• Kode tidak sempat dimasukkan\n\n` +
+        `Ketik */startSentinel ${number}* untuk membuat kode baru. ` +
+        `Pastikan nomornya sudah benar.`,
+    },
+    job.quoted,
+    "notice timeout",
+  );
+
+  cancelPairing(number, "timeout");
+}
+
+/**
+ * Terbitkan kode 8 karakter untuk sesi client dan kirimkan ke user.
+ *
+ * Kapan dipanggil: saat server mengirim `pair-device` (lihat hook XMPP di
+ * createSession). Itulah titik socket sudah siap menerima node — dan penting,
+ * `connection === 'open'` BUKAN pemicu yang benar: sesi yang belum pernah
+ * login tidak akan pernah 'open' sebelum pairing selesai, jadi menunggu 'open'
+ * berarti menunggu hasil sebelum menyebabkan sebabnya.
+ *
+ * requestPairingCode() -> sendNode() -> sendRawMessage() melempar
+ * `Connection Closed` bila ws belum open, jadi pengaman ws.isOpen tetap ada.
+ */
+async function issuePairingCode(sock, sessionKey) {
+  if (sock.authState?.creds?.registered) return; // sudah tertaut, tidak perlu
+
+  const job = pairingJobs.get(sessionKey);
+  if (!job) return; // sesi ini tidak sedang dalam proses pairing
+
+  // Kode hanya boleh diterbitkan SEKALI per job. Percobaan kedua atas socket
+  // yang sama akan menimpa creds.pairingCode — dan link_code_pairing_nonce
+  // selalu '0', jadi companion_hello kedua memakai nonce basi dan ditolak.
+  // Job di-reset oleh cancelPairing() saat gagal/timeout, bukan di sini.
+  if (job.codeIssued) return;
+
+  // Setelah pair-success, server mengirim `pair-device` LAGI saat reconnect
+  // (terlihat di log: 15:12:39). Menerbitkan kode baru di titik itu akan
+  // menimpa kode yang sudah dipakai HP dan membingungkan pengguna; yang
+  // dibutuhkan sesi ini hanyalah login.
+  if (sock.authState?.creds?.me?.id) return;
+
+  if (sock.ws?.isOpen !== true) {
+    logPair("pairing:skip-not-open", { number: sessionKey });
+    return;
+  }
+
+  try {
+    // Catat id iq yang akan dikirim requestPairingCode supaya balasannya bisa
+    // dikenali di hook "CB:iq,,". Baileys memakai generateMessageTag() untuk
+    // setiap node ber-id, jadi kita pakai tag yang sama sebagai prediktor.
+    const iqId = typeof sock.generateMessageTag === "function"
+      ? sock.generateMessageTag()
+      : null;
+    if (iqId) {
+      awaitingCompanionReg.set(iqId, { number: sessionKey });
+      setTimeout(() => awaitingCompanionReg.delete(iqId), 60_000);
+    }
+
+    const code = await sock.requestPairingCode(sessionKey);
+    job.codeIssued = true;
+    job.code = code;
+    clearTimeout(job.timer);
+    job.timer = setTimeout(
+      () => onPairingTimeout(sessionKey),
+      PAIRING_TIMEOUT_MS,
+    );
+    logPair("pairing:code-issued", { number: sessionKey });
+
+    await sendGatewayText(
+      {
+        jid: job.replyJid,
+        body:
+          `🔑 *KODE TAUTAN SENTINEL*\n\n` +
+          `Nomor: *${sessionKey}*\n` +
+          `Kode: *${code}*\n\n` +
+          `Cara memasukkan:\n` +
+          `1️⃣ Buka WhatsApp di HP nomor di atas\n` +
+          `2️⃣ *Setelan* → *Perangkat Tertaut*\n` +
+          `3️⃣ *Tautkan Perangkat* → *Tautkan dengan Nomor Telepon*\n` +
+          `4️⃣ Masukkan kode di atas\n\n` +
+          `⚠️ Kode hangus dalam 3 menit.`,
+      },
+      job.quoted,
+      "kode tautan",
+    );
+  } catch (err) {
+    // requestPairingCode mengisi creds.me SEBELUM mengirim node. Kalau
+    // pengirimannya gagal, creds.me tertinggal terisi padahal belum terdaftar —
+    // sesi ini sudah tidak bisa dipakai lagi. Buang sesi + folder auth-nya
+    // supaya percobaan berikutnya mulai bersih.
+    logPair("pairing:code-failed", {
+      number: sessionKey,
+      err: err?.message,
+      statusCode: getStatusCode(err),
+      credsMePoisoned: !!sock.authState?.creds?.me,
+    });
+    await sendGatewayText(
+      {
+        jid: job.replyJid,
+        body:
+          `❌ *Gagal membuat kode tautan untuk ${sessionKey}.*\n\n` +
+          `Coba lagi dengan */startSentinel ${sessionKey}*.`,
+      },
+      job.quoted,
+      "notice gagal",
+    );
+    cancelPairing(sessionKey, "code-request-failed");
+  }
+}
+
+/**
+ * Buat socket Baileys. Bot utama memakai GATEWAY_KEY; tiap nomor client
+ * memakai nomornya sendiri sehingga punya folder auth dan kredensial terpisah.
+ */
+async function createSession(sessionKey, isGateway = false, opts = {}) {
   const folderName = isGateway
     ? "auth_info_baileys"
     : `auth_info_baileys_${sessionKey}`;
@@ -211,6 +410,36 @@ async function createSession(sessionKey, isGateway = false) {
   }
 
   const { state, saveCreds } = await useMultiFileAuthState(folderPath);
+
+  // Reconnect pasca-pair-success (515 restart required).
+  //
+  // Baileys memilih handshake lewat `if (!creds.me)`: ADA creds.me -> login
+  // (generateLoginNode, TANPA devicePairingData); TIDAK ADA -> registrasi
+  // (generateRegistrationNode, DENGAN devicePairingData).
+  //
+  // Masalahnya configureSuccessfulPairing() (validate-connection.js:191) TIDAK
+  // PERNAH mengisi creds.registered = true. Jadi setelah pair-success, creds.me
+  // terisi tapi registered tetap false — dan setiap reconnect memakai jalur
+  // login yang tidak pernah mengirim devicePairingData lagi. Device sebenarnya
+  // SUDAH terdaftar di server (itulah yang dikonfirmasi pair-success), tapi
+  // client tidak pernah menyelesaikan login-nya, dan HP akhirnya melaporkan
+  // "couldn't link device".
+  //
+  // Solusinya: pada restart pertama setelah pair-success, buang creds.me dari
+  // state in-memory sehingga jalur REGISTRASI terpilih kembali dan
+  // devicePairingData terkirim ulang. Kunci-kunci signal (noiseKey, signed
+  // identity, prekey) TIDAK disentuh — justru itu yang membuat server mengenali
+  // device yang sama.
+  let postPairRestart = false;
+  if (opts.afterPairSuccess && !isGateway && state.creds?.me && state.creds.registered !== true) {
+    postPairRestart = true;
+    delete state.creds.me;
+    logPair("session:post-pair-restart", {
+      key: sessionKey,
+      resendPairingData: true,
+      hadMe: true,
+    });
+  }
 
   const messageRetryCache = new NodeCache({ stdTTL: 600 });
   let contactsMap = {};
@@ -236,9 +465,23 @@ async function createSession(sessionKey, isGateway = false) {
 
   const waVersion = await resolveWaVersion();
 
+  logPair("session:create", {
+    key: sessionKey,
+    isGateway,
+    folder: folderName,
+    browser: BROWSER_IDENTITY.join("/"),
+    // Nilai yang benar-benar dikirim ke server. `display` dipakai apa adanya
+    // sebagai companion_platform_display dan DIVALIDASI server pada jalur kode;
+    // `platformId` != 1/7/8 berarti identitas ini akan ditolak.
+    display: `${BROWSER_IDENTITY[1]} (${BROWSER_IDENTITY[0]})`,
+    platformId: getCompanionWebClientType(BROWSER_IDENTITY),
+    version: waVersion?.join("."),
+    logLevel: isGateway ? WA_LOG_LEVEL : WA_LOG_LEVEL,
+  });
+
   const sock = makeWASocket({
     auth: state,
-    logger: pino({ level: isGateway ? "debug" : "silent" }),
+    logger: makeBaileysLogger(sessionKey, isGateway ? WA_LOG_LEVEL : WA_LOG_LEVEL),
     browser: BROWSER_IDENTITY,
     ...(waVersion ? { version: waVersion } : {}),
     markOnlineOnConnect: false,
@@ -257,20 +500,39 @@ async function createSession(sessionKey, isGateway = false) {
 
   sessions[sessionKey] = { sock, contactsMap, messageRetryCache };
 
+  // Sekali sesi terbukti teracuni (creds.me terisi tanpa registered), jangan
+  // proses lagi — listener ini bisa terpanggil berkali-kali saat reconnect.
+  let pairingFailed = false;
+  // Server sudah mengonfirmasi penautan (pair-success). Setelah ini creds.me
+  // terisi dan registered baru true setelah login — jadi flag inilah yang
+  // membedakan "pairing berhasil, sedang login" dari "sesi teracuni".
+  let sawPairSuccess = false;
+
   sock.ev.on("connection.update", async (update) => {
-    const { connection, qr, lastDisconnect } = update;
+    const { connection, qr, lastDisconnect, isNewLogin, receivedPendingNotifications } = update;
     const statusCode = getStatusCode(lastDisconnect?.error);
 
-    // GATEWAY: QR pairing. Bot utama sendiri TIDAK bisa menautkan device lain
-    // lewat kode 8 karakter — hanya HP primary yang berhak. Karena itu QR yang
-    // diterbitkan di sini adalah QR untuk bot utama; HP client yang memindainya.
+    // Jejak lengkap setiap transisi koneksi. Sebelumnya hanya `connection`
+    // yang dicetak, sehingga tahap registrasi/pairing tidak terlihat sama sekali.
+    logPair("connection.update", {
+      key: sessionKey,
+      connection,
+      qr: qr ? `yes(len=${qr.length})` : undefined,
+      isNewLogin,
+      receivedPendingNotifications,
+      statusCode,
+      errMsg: lastDisconnect?.error?.message,
+      errData: lastDisconnect?.error?.data
+        ? JSON.stringify(lastDisconnect.error.data).slice(0, 400)
+        : undefined,
+    });
+
+    // --- Sesi GATEWAY: QR login pertama --------------------------------
+    //
+    // Bot utama harus login dulu sebelum bisa mengirim pesan apa pun, jadi QR
+    // login-nya tidak mungkin dikirim lewat chat. Cetak ke terminal.
     if (qr && isGateway) {
       lastGatewayQr = qr;
-
-      // Bot utama belum punya creds.me = belum pernah login. Dalam keadaan ini
-      // ia belum bisa mengirim pesan apa pun, jadi QR TIDAK mungkin dikirim
-      // lewat chat. Cetak ke terminal supaya bisa dipindai langsung dari
-      // `pm2 logs` — inilah jalur login pertama bot utama.
       const notLoggedIn = !sock.authState?.creds?.me?.id;
       if (notLoggedIn) {
         console.log(
@@ -283,14 +545,49 @@ async function createSession(sessionKey, isGateway = false) {
         console.log(
           "\n[GATEWAY] ⏳ QR ini berganti otomatis. Biarkan terminal tetap terbuka.\n",
         );
-        return;
       }
+    }
 
-      // Bot utama sudah login: QR ini untuk client yang menunggu /startSentinel.
-      console.log(
-        "[GATEWAY] 🔑 QR tautan diterbitkan untuk permintaan client.",
-      );
-      flushPendingLinks(qr);
+    // Deteksi sesi yang teracuni: requestPairingCode() mengisi creds.me dan
+    // creds.registered = false SEBELUM server mengonfirmasi apa pun. Begitu
+    // creds.me terisi, validateConnection memilih jalur LOGIN
+    // (generateLoginNode, tanpa devicePairingData) untuk semua reconnect
+    // berikutnya — sehingga device tidak akan pernah terdaftar, kode tidak akan
+    // pernah cocok, dan yang tersisa hanya 408 -> 401 LoggedOut.
+    //
+    // Jadi melihat creds.me terisi pada sesi yang belum registered berarti sesi
+    // ini sudah mati; tidak ada gunanya menunggu sisa timeout 3 menit.
+    if (!isGateway && connection === "connecting" && !pairingFailed) {
+      const creds = sock.authState?.creds;
+      // Hanya anggap teracuni kalau BELUM ada pair-success. Setelah pair-success,
+      // creds.me juga terisi (dan registered masih false sampai login selesai) —
+      // itu kondisi NORMAL, bukan keracunan.
+      if (creds?.me && creds.registered !== true && !sawPairSuccess) {
+        const job = pairingJobs.get(sessionKey);
+        // Abaikan kalau companion_hello belum pernah terkirim pada job ini:
+        // creds.me bisa berasal dari sisa proses sebelumnya yang belum dibersihkan.
+        if (job?.codeIssued) {
+          pairingFailed = true;
+          logPair("pairing:creds-poisoned", {
+            number: sessionKey,
+            credsMe: creds.me?.id,
+            pairingCode: creds.pairingCode,
+          });
+          await sendGatewayText(
+            {
+              jid: job.replyJid,
+              body:
+                `❌ *Tautan untuk ${sessionKey} ditolak WhatsApp.*\n\n` +
+                `Sesi ini sudah tidak bisa dilanjutkan. Ketik ` +
+                `*/startSentinel ${sessionKey}* untuk memulai ulang dengan sesi bersih.`,
+            },
+            job.quoted,
+            "notice sesi teracuni",
+          );
+          cancelPairing(sessionKey, "creds-me-poisoned");
+          return;
+        }
+      }
     }
 
     if (connection === "close") {
@@ -326,10 +623,11 @@ async function createSession(sessionKey, isGateway = false) {
       if (statusCode === 515) {
         delay = 2000; // Restart Required — server minta reconnect
       } else if (statusCode === 428) {
-        // 428: Precondition Required — WhatsApp menahan koneksi (anti-spam).
-        // Reconnect cepat justru memperpanjang penalti, jadi tunggu lama.
+        // 428 = DisconnectReason.connectionClosed — konstanta INTERNAL Baileys
+        // yang berarti "TCP ditutup", BUKAN pesan dari WhatsApp. Jangan diberi
+        // label "ditahan WhatsApp"; itu menyesatkan saat membaca log.
         console.log(
-          `[${sessionKey}] ⚠️ Ditahan WhatsApp (428). Menunda reconnect 2 menit...`,
+          `[${sessionKey}] ⚠️ Koneksi ditutup (428 / connectionClosed). Menunda reconnect 2 menit...`,
         );
         delay = 120000;
       } else if (statusCode === 429) {
@@ -344,12 +642,61 @@ async function createSession(sessionKey, isGateway = false) {
         delay = 30000;
       }
 
-      // Sesi client per-nomor sudah tidak dipakai lagi (lihat catatan di
-      // messages.upsert): hanya bot utama yang hidup.
+      // Sesi client yang masih menunggu pairing.
       if (!isGateway) {
+        const job = pairingJobs.get(sessionKey);
+        if (job) {
+          // 515 "restart required" SETELAH pair-success BUKAN kegagalan — itu
+          // langkah normal pasca-penautan: WhatsApp meminta socket reconnect
+          // supaya login memakai kredensial yang baru saja diterbitkan. Log
+          // membuktikannya: me.id 628...:44@s.whatsapp.net + isNewLogin=true +
+          // pair-success, baru 515.
+          //
+          // Membatalkan pairing di sini berarti kita memutus HP tepat saat ia
+          // menyelesaikan penautan, dan HP melaporkan "couldn't link device".
+          // Jadi: kalau creds sudah punya device id, ini reconnect normal.
+          const pairConfirmed = !!sock.authState?.creds?.me?.id;
+          if (statusCode === 515 && pairConfirmed) {
+            logPair("pairing:restart-required", {
+              number: sessionKey,
+              me: sock.authState.creds.me.id,
+              action: "reconnect-with-pairing-data",
+            });
+            // afterPairSuccess: buang creds.me di sesi baru supaya jalur
+            // registrasi terpilih dan devicePairingData terkirim ulang.
+            // Tanpa ini reconnect memakai jalur login dan tidak pernah selesai.
+            setTimeout(
+              () => createSession(sessionKey, false, { afterPairSuccess: true }),
+              1000,
+            );
+            return;
+          }
+
+          logPair("pairing:connection-lost", {
+            number: sessionKey,
+            statusCode,
+            pairConfirmed,
+            companionHelloSent: !!job.codeIssued,
+          });
+          await sendGatewayText(
+            {
+              jid: job.replyJid,
+              body:
+                `⚠️ *Koneksi terputus saat menyiapkan tautan untuk ${sessionKey}.*\n\n` +
+                `Ketik */startSentinel ${sessionKey}* untuk membuat kode baru.`,
+            },
+            job.quoted,
+            "notice koneksi pairing",
+          );
+          cancelPairing(sessionKey, "connection-lost-during-pairing");
+          return;
+        }
+
+        // Sesi client yang sudah tertaut: reconnect normal.
         console.log(
-          `[${sessionKey}] Sesi client tidak lagi digunakan. Tidak reconnect.`,
+          `[${sessionKey}] Menyambung ulang dalam ${delay / 1000} detik...`,
         );
+        setTimeout(() => createSession(sessionKey, false), delay);
         return;
       }
 
@@ -365,8 +712,107 @@ async function createSession(sessionKey, isGateway = false) {
           `[Gateway] Bot JID (normalized): ${jidNormalizedUser(sock.user.id)}`,
         );
       }
+
+      // Sesi client berhasil tertaut: hentikan timer, catat di activeUsers,
+      // dan kirim konfirmasi ke pengirim perintah.
+      if (!isGateway) {
+        const job = pairingJobs.get(sessionKey);
+        if (job) {
+          clearTimeout(job.timer);
+          pairingJobs.delete(sessionKey);
+        }
+
+        if (!activeUsers.includes(sessionKey)) {
+          activeUsers.push(sessionKey);
+          saveActiveUsers(activeUsers);
+        }
+
+        logPair("pairing:success", {
+          number: sessionKey,
+          jid: sock.user?.id,
+        });
+
+        if (job) {
+          await sendGatewayText(
+            {
+              jid: job.replyJid,
+              body:
+                `✅ *SENTINEL AKTIF*\n\n` +
+                `Nomor *${sessionKey}* berhasil ditautkan dan kini dipantau.\n\n` +
+                `Kalau ada file atau link mencurigakan yang masuk, SENTINEL akan ` +
+                `menganalisisnya dan mengirim peringatan ke chat ini.`,
+            },
+            job.quoted,
+            "konfirmasi sukses",
+          );
+        }
+      }
     }
   });
+
+  // Jejak stanza handshake penautan. Baileys menerima `pair-device` dari server
+  // (berisi ref untuk QR) dan `pair-success` saat HP selesai memindai. Sebelumnya
+  // dua peristiwa ini tidak pernah tercetak, sehingga "pairing failed" di HP
+  // tidak meninggalkan jejak apa pun di log.
+  const wsRef = sock.ws;
+  if (wsRef && typeof wsRef.on === "function") {
+    wsRef.on("CB:iq,type:set,pair-device", (stanza) => {
+      logPair("xmpp:pair-device", {
+        key: sessionKey,
+        id: stanza?.attrs?.id,
+        from: stanza?.attrs?.from,
+      });
+      // Server baru saja menyiapkan QR untuk sesi ini — artinya socket siap
+      // menerima node. Inilah saat yang tepat meminta kode 8 karakter; ia akan
+      // menggantikan jalur QR (requestPairingCode mengisi creds.me).
+      if (!isGateway) {
+        void issuePairingCode(sock, sessionKey);
+      }
+    });
+    wsRef.on("CB:iq,,pair-success", (stanza) => {
+      logPair("xmpp:pair-success", {
+        key: sessionKey,
+        id: stanza?.attrs?.id,
+      });
+      // Server sudah menerima penautan. Hentikan hitungan mundur kode: yang
+      // tersisa hanyalah reconnect 515 dan login. Membiarkan timer berjalan
+      // berisiko membatalkan sesi yang sebenarnya sudah berhasil.
+      if (!isGateway) {
+        sawPairSuccess = true;
+        const job = pairingJobs.get(sessionKey);
+        if (job) clearTimeout(job.timer);
+      }
+    });
+    // Balasan server untuk SELURUH iq ber-id, termasuk link_code_companion_reg.
+    //
+    // Ini satu-satunya cara melihat penolakan pada jalur kode: requestPairingCode
+    // membuat kode secara lokal SEBELUM node dikirim dan tidak menunggu ack,
+    // jadi ia tetap "berhasil" walau server membalas error. Tanpa hook ini,
+    // penolakan config (400 bad-request) dan regresi protokol WhatsApp
+    // menghasilkan log yang identik.
+    wsRef.on("CB:iq,,", (stanza) => {
+      if (stanza?.attrs?.type !== "result") return;
+      const id = stanza?.attrs?.id;
+      if (!id || !awaitingCompanionReg.has(id)) return;
+      const expected = awaitingCompanionReg.get(id);
+      awaitingCompanionReg.delete(id);
+      logPair("xmpp:companion-reg-reply", {
+        key: sessionKey,
+        number: expected.number,
+        result: "result/accepted",
+      });
+    });
+    wsRef.on("CB:xmlstreamend", () => {
+      logPair("xmpp:stream-end", { key: sessionKey });
+    });
+    wsRef.on("CB:failure", (node) => {
+      logPair("xmpp:failure", {
+        key: sessionKey,
+        reason: node?.attrs?.reason,
+        code: node?.attrs?.code,
+      });
+    });
+  }
 
   sock.ev.on("creds.update", saveCreds);
 
@@ -447,38 +893,91 @@ async function createSession(sessionKey, isGateway = false) {
     // COMMAND HANDLING (HANYA GATEWAY)
     if (isGateway && text.trim().startsWith("/startSentinel")) {
       const replyJid = getReplyJid(sock, msg);
-      console.log(
-        `[Gateway] /startSentinel dari ${sender_id} | replyJid: ${replyJid}`,
-      );
+      const args = text.trim().split(/\s+/);
+      const rawNumber = args[1];
+      const number = normalizePhoneNumber(rawNumber);
+
+      logPair("cmd:startSentinel", {
+        from: sender_id,
+        replyJid,
+        arg: rawNumber,
+        parsed: number,
+      });
+
+      if (!number) {
+        await sendGatewayText(
+          {
+            jid: replyJid,
+            body:
+              `❌ *Format nomor tidak valid.*\n\n` +
+              `Gunakan format internasional tanpa tanda baca, contoh:\n` +
+              `*/startSentinel 6281234567890*\n\n` +
+              `Nomor harus terdiri dari 8–15 digit.`,
+          },
+          msg,
+          "notice nomor invalid",
+        );
+        return;
+      }
+
+      const existingJob = pairingJobs.get(number);
+      if (existingJob && existingJob.code) {
+        // Kode masih berlaku — kirim ulang daripada membuat yang baru dan
+        // membatalkan kode yang mungkin sudah setengah dimasukkan user.
+        await sendGatewayText(
+          {
+            jid: replyJid,
+            body:
+              `🔑 *Kode tautan untuk ${number} masih berlaku:*\n\n` +
+              `*${existingJob.code}*\n\n` +
+              `Masukkan lewat WhatsApp → *Setelan* → *Perangkat Tertaut* → ` +
+              `*Tautkan dengan Nomor Telepon*.\n\n` +
+              `Kalau mau kode baru, tunggu kode ini hangus (± 3 menit).`,
+          },
+          msg,
+          "kode ulang",
+        );
+        return;
+      }
 
       try {
-        // QR dari handshake terakhir masih valid selama belum hangus.
-        let qr = lastGatewayQr;
-        if (!qr) {
-          // Socket sudah terhubung lama & QR lama sudah hilang: minta QR baru.
-          // Hanya aman dilakukan saat tidak ada sesi client yang bergantung.
-          console.log(
-            `[Gateway] QR lama tidak tersedia, menunggu QR baru dari server...`,
-          );
-          pendingLinks.set(replyJid, { at: Date.now(), quoted: msg });
-          sock.ws.close(); // memicu reconnect 515 → handshake baru → QR baru
-          return;
-        }
+        // Sesi baru khusus nomor ini. Kode pairing akan diterbitkan dari sesi
+        // ini (lihat handler connection.update), bukan dari sesi gateway.
+        pairingJobs.set(number, {
+          replyJid,
+          quoted: msg,
+          at: Date.now(),
+          mode: "code",
+          code: null,
+          codeIssued: false, // dikunci true oleh issuePairingCode()
+          timer: setTimeout(() => onPairingTimeout(number), PAIRING_TIMEOUT_MS),
+        });
 
-        await sendLinkQrTo(sock, replyJid, qr, msg);
+        await sendGatewayText(
+          {
+            jid: replyJid,
+            body:
+              `⏳ *Menyiapkan tautan untuk ${number}...*\n\n` +
+              `Kode akan dikirim ke chat ini dalam beberapa detik.`,
+          },
+          msg,
+          "notice menyiapkan",
+        );
+
+        await createSession(number, false);
       } catch (err) {
-        console.error(`[Gateway] ❌ Gagal kirim QR tautan:`, err.message);
-        try {
-          await sock.sendMessage(
-            replyJid,
-            {
-              text: "❌ Gagal membuat QR tautan. Coba lagi sebentar lagi atau hubungi admin.",
-            },
-            { quoted: msg },
-          );
-        } catch (sendErr) {
-          console.error(`[Gateway] Gagal kirim error notice:`, sendErr.message);
-        }
+        console.error(`[Gateway] ❌ Gagal menyiapkan sesi ${number}:`, err.message);
+        cancelPairing(number, "session-setup-failed");
+        await sendGatewayText(
+          {
+            jid: replyJid,
+            body:
+              `❌ *Gagal menyiapkan tautan untuk ${number}.*\n\n` +
+              `Coba lagi sebentar lagi. Kalau terus gagal, hubungi admin.`,
+          },
+          msg,
+          "notice gagal sesi",
+        );
       }
       return;
     }
@@ -517,7 +1016,11 @@ async function createSession(sessionKey, isGateway = false) {
       );
       activeUsers = [];
       saveActiveUsers(activeUsers);
-      pendingLinks.clear();
+      // Batalkan semua penautan yang sedang berjalan supaya tidak ada sesi
+      // client yang tertinggal setelah layanan dihentikan.
+      for (const number of [...pairingJobs.keys()]) {
+        cancelPairing(number, "stopSentinel-all");
+      }
 
       try {
         await sock.sendMessage(
@@ -588,27 +1091,29 @@ async function createSession(sessionKey, isGateway = false) {
             }
           }
 
-          // Laporan ditandai ke tiap client tertaut agar alert sampai ke mereka.
-          const reportTargets = activeUsers.length > 0 ? activeUsers : [null];
+          // Laporan ditujukan ke PEMILIK chat ini saja (`sessionKey`), bukan ke
+          // semua client tertaut. Sentinel Core memakai sender_id ini sebagai
+          // tujuan alert (main.py: send_alert_to_user -> /api/send-message), jadi
+          // mengirim ke semua activeUsers berarti tiap client menerima bocoran
+          // ancaman milik nomor orang lain.
+          const reportTarget = sessionKey;
 
           console.log(
             `[${sessionKey}] Terdeteksi link/file dari: ${senderName}`,
           );
 
-          for (const target of reportTargets) {
-            await axios.post(
-              SENTINEL_API_URL,
-              {
-                sender_id: target, // null = pengirim tidak dikenal, biar Core yang putuskan
-                platform: "whatsapp",
-                urls: urls,
-                file_path: file_path,
-                original_sender: senderName,
-                original_message: text,
-              },
-              { headers: { "X-API-Key": CORE_API_KEY } },
-            );
-          }
+          await axios.post(
+            SENTINEL_API_URL,
+            {
+              sender_id: reportTarget,
+              platform: "whatsapp",
+              urls: urls,
+              file_path: file_path,
+              original_sender: senderName,
+              original_message: text,
+            },
+            { headers: { "X-API-Key": CORE_API_KEY } },
+          );
         } catch (err) {
           console.error(
             `[${sessionKey}] Error post ke Sentinel Core:`,
@@ -669,7 +1174,11 @@ app.post("/api/send-message", authenticateApiKey, async (req, res) => {
         .send({ error: "Gateway belum terhubung ke WhatsApp" });
     }
 
-    // Kirim ke self-chat nomor client. Kalau `number` bukan JID, bentuk JID-nya.
+    // Alert dikirim dari sesi BOT UTAMA ke nomor client, jadi yang muncul di HP
+    // client adalah chat dengan bot utama SENTINEL — bukan "Message yourself".
+    // Ini disengaja: chat dengan bot selalu terlihat di daftar chat, sedangkan
+    // self-chat tersembunyi sampai client membukanya sendiri. Kalau `number`
+    // sudah berupa JID, pakai apa adanya.
     const targetJid = number.includes("@")
       ? number
       : `${number.replace(/\D/g, "")}@s.whatsapp.net`;
@@ -705,7 +1214,16 @@ async function startServer() {
   jidNormalizedUser = baileys.jidNormalizedUser;
   Browsers = baileys.Browsers;
   fetchLatestWaWebVersion = baileys.fetchLatestWaWebVersion;
-  BROWSER_IDENTITY = Browsers.windows("Desktop");
+  getCompanionWebClientType = baileys.getCompanionWebClientType;
+  // Jangan pakai Browsers.windows("Desktop") di sini: helper itu mengisi
+  // elemen kedua dengan "Desktop", yang oleh getPlatformType() dipetakan ke
+  // enum DESKTOP (7), dan koneksi ditutup tepat setelah registrasi dikirim.
+  // Biarkan BROWSER_IDENTITY seperti yang dideklarasikan di atas.
+  console.log(
+    `[Init] Identitas device: os=${BROWSER_IDENTITY[0]} platform=${BROWSER_IDENTITY[1]} ` +
+      `display="${BROWSER_IDENTITY[1]} (${BROWSER_IDENTITY[0]})" ` +
+      `companionPlatformId=${getCompanionWebClientType?.(BROWSER_IDENTITY) ?? "?"}`,
+  );
 
   if (!fetchLatestWaWebVersion) {
     console.warn(
