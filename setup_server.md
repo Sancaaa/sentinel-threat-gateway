@@ -92,8 +92,26 @@ sungguhan — termasuk bahwa Safe Browsing benar-benar mendeteksi, bukan sekadar
 "selalu balas bersih". Harapan akhirnya:
 
 ```
-HASIL: SEMUA 17 PEMERIKSAAN LULUS — deploy sudah benar
+HASIL: 16 LULUS, 1 dilewati, 0 gagal
 ```
+
+**Angkanya bisa berbeda di tempat lain, dan itu normal.** Ada tiga keadaan,
+bukan dua: **lulus**, **gagal**, dan **dilewati**. Yang ketiga berarti "belum
+teruji di sini" — bukan "berhasil". Kalau `osint_search` dilewati karena
+jaringan, jalankan skrip ini di server; di sana DNS-nya bersih dan uji itu
+jalan penuh.
+
+> **`osint_search` gagal ~40% di laptop ini, dan itu bukan bug kode.**
+> DNS jaringan lokal mengembalikan IP yang salah untuk `duckduckgo.com`
+> (resolver lokal → `202.3.218.137`; resolver publik → `172.67.190.60` /
+> Cloudflare). Jalur cadangan `scraping-html` bahkan gagal dengan
+> `SSLCertVerificationError` — sertifikat yang dipersembahkan bukan milik
+> DuckDuckGo, yang justru **membuktikan** hijacking-nya.
+>
+> Percobaan ulang 3x sempat dicoba dan **tidak menyelesaikannya**: 2 dari 15
+> masih gagal, dan latensi rata-rata naik dari ~5 detik ke **11,7 detik**
+> (terburuk 34 detik). Percobaan ulang dihapus. Yang benar adalah memperbaiki
+> DNS laptop, bukan menambah retry di dalam kode.
 
 > **Kenapa perlu skrip terpisah.** Log boot uvicorn **identik** antara kode lama
 > dan kode baru (`Application startup complete` selalu sama). Jadi "server
@@ -229,9 +247,24 @@ belum lengkap:
 |---|---|---|
 | `DEEPSEEK_API_KEY` | `test_hermes_agent` | uji loop agent lolos palsu (guard "tanpa key → fallback") |
 | `TELEGRAM_BOT_TOKEN` | `test_alert_delivery` | stub Telegram membaca token asli |
-| `GOOGLE_SAFEBROWSING_API_KEY` | `verify_deploy` | uji "Safe Browsing mendeteksi" gagal |
-| `VIRUSTOTAL_API_KEY` | `verify_deploy` | uji "tidak melempar tanpa key" tetap lolos |
+| `VIRUSTOTAL_API_KEY` | `test_vt_states`, `verify_deploy` | uji "tidak melempar tanpa key" tetap lolos |
 | `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`, `VPS_PORT` | `deploy.yml` | deploy tidak bisa SSH ke server |
+
+> **`GOOGLE_SAFEBROWSING_API_KEY` TIDAK perlu diset di CI.** Kunci produksi
+> sengaja dibatasi di Google Cloud Console (IP/referrer), jadi kunci yang sama
+> sah-sah saja ditolak `403` dari IP runner GitHub. Menjadikannya kegagalan CI
+> berarti memaksa menurunkan keamanan kunci demi test. Di CI uji ini
+> **dilewati** dan dilaporkan sebagai `[SKIP ]` — jujur bahwa bagian ini belum
+> teruji, bukan mengaku sudah. Yang menguji kunci ini adalah **server**, karena
+> di sanalah kunci itu menentukan agent bisa mencapai `MALICIOUS`.
+
+> **`osint_search` juga bisa `[SKIP ]` di CI.** Runner GitHub memakai IP
+> datacenter, dan DuckDuckGo memang membalas `202` kosong untuk scraper dari
+> sana — persis masalah yang membuat `ddgs` dipilih sejak awal. Kalau
+> pemeriksaan ini gagal **karena jaringan/DNS/timeout**, ia dilaporkan sebagai
+> dilewati, bukan gagal. Tapi kalau ia jatuh ke penyedia cadangan
+> `scraping-html` atau gagal karena sebab lain, itu tetap **GAGAL** — karena
+> yang itu regresi kode sungguhan, bukan masalah jaringan.
 
 > Untuk `VPS_SSH_KEY`, pakai kunci privat khusus deploy (ed25519 lebih baik
 > dari RSA) — jangan kunci pribadi Anda. Kunci publiknya ditaruh di

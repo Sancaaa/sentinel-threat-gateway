@@ -85,9 +85,35 @@ def _osint_via_ddgs(query: str, max_results: int = 3) -> str:
     server lomba (IP datacenter). `ddgs` memakai API internal sehingga tidak
     terkena masalah itu.
     """
+    # SATU percobaan saja — tanpa percobaan ulang.
+    #
+    # Riwayat: sempat dipasang 3 percobaan ulang untuk menutupi kegagalan
+    # bergantian yang diukur di laptop pengembangan (~40%). Hasil pengukuran
+    # 15 panggilan: 2 masih gagal dan latensi rata-rata naik ke 11,7 detik,
+    # dengan satu panggilan 34 detik. Percobaan ulang TIDAK menyelesaikan
+    # masalahnya — hanya menambah latensi pada pipeline yang dipanggil di
+    # dalam loop agent yang punya batas langkah. Jadi dihapus.
+    #
+    # Penyebab kegagalan bergantian itu SEBENARNYA ada di luar kode: DNS
+    # jaringan pengembangan mengembalikan IP yang salah untuk duckduckgo.com
+    # (resolver publik memberi 172.67.190.60 / Cloudflare; resolver lokal
+    # memberi 202.3.218.137 yang tidak menerima koneksi). Percobaan ulang di
+    # dalam proses tidak bisa menutupi DNS yang di-hijack — yang benar adalah
+    # memperbaiki DNS-nya. Di server yang DNS-nya bersih, tingkat kegagalan
+    # jauh lebih rendah.
+    #
+    # `timeout` default ddgs 5 detik terlalu lama untuk loop agent; 3 detik
+    # cukup karena DuckDuckGo menjawab <1 detik saat sehat — habis waktu 3
+    # detik berarti memang tidak akan dijawab.
     from ddgs import DDGS
 
-    hasil = DDGS().text(query, max_results=max_results)
+    try:
+        hasil = DDGS(timeout=3).text(query, max_results=max_results)
+    except Exception as e:
+        # Bukan "tidak ada hasil" — ini kegagalan yang harus terlihat.
+        _log(f"      [OSINT] ddgs gagal: {type(e).__name__}: {e}")
+        raise
+
     if not hasil:
         return OSINT_KOSONG
 

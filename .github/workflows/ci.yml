@@ -77,14 +77,24 @@ jobs:
         env:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          GOOGLE_SAFEBROWSING_API_KEY: ${{ secrets.GOOGLE_SAFEBROWSING_API_KEY }}
           VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
           SENTINEL_WEBHOOK_API_KEY: "kunci-uji-ci-bukan-produksi"
         run: |
+          # GOOGLE_SAFEBROWSING_API_KEY SENGAJA TIDAK ada di sini.
+          #
+          # Kunci produksi dibatasi di Google Cloud Console (IP/referrer), jadi
+          # kunci yang sama akan ditolak 403 dari IP runner GitHub — dan
+          # menjadikan itu kegagalan CI berarti memaksa menurunkan keamanan
+          # kunci demi test. Uji Safe Browsing DILEWATI di CI (lihat
+          # verify_deploy.py) dan diuji penuh di server.
+          #
+          # Menuliskan kunci yang tidak pernah diuji ke .env runner hanya
+          # memperluas permukaan kebocoran tanpa manfaat apa pun.
+
           # Nilai TIDAK pernah dicetak. Kalau ada yang kosong, kita laporkan
           # NAMANYA saja, bukan isinya.
           hilang=""
-          for n in DEEPSEEK_API_KEY TELEGRAM_BOT_TOKEN GOOGLE_SAFEBROWSING_API_KEY VIRUSTOTAL_API_KEY; do
+          for n in DEEPSEEK_API_KEY TELEGRAM_BOT_TOKEN VIRUSTOTAL_API_KEY; do
             eval "v=\$$n"
             if [ -z "$v" ]; then hilang="$hilang $n"; fi
           done
@@ -98,7 +108,6 @@ jobs:
           {
             echo "DEEPSEEK_API_KEY=$DEEPSEEK_API_KEY"
             echo "TELEGRAM_BOT_TOKEN=$TELEGRAM_BOT_TOKEN"
-            echo "GOOGLE_SAFEBROWSING_API_KEY=$GOOGLE_SAFEBROWSING_API_KEY"
             echo "VIRUSTOTAL_API_KEY=$VIRUSTOTAL_API_KEY"
             echo "SENTINEL_WEBHOOK_API_KEY=$SENTINEL_WEBHOOK_API_KEY"
           } > .env
