@@ -409,6 +409,69 @@ Kalau 4 muncul tapi 5 tidak, masalahnya di `/api/send-message` — cek
 
 ---
 
+## 8c. Kenapa bot bisa terlihat "belum tertaut" padahal sesinya utuh
+
+Gejala yang pernah terjadi nyata: setelah deploy ulang, chat dari client
+terasa seperti belum pairing — bot membaca pesannya, tapi tidak ada balasan.
+
+**Sesi WhatsApp TIDAK hilang.** `auth_info_baileys/` dan
+`wa_active_users.json` ada di `.gitignore` dan **tidak pernah** ter-commit,
+jadi `git reset --hard` di `deploy.yml` tidak menyentuhnya sama sekali. Bukti
+sesi sehat:
+
+```bash
+cd ~/sentinel-threat-gateway/wa_gateway
+ls -la auth_info_baileys/creds.json    # harus ada
+cat wa_active_users.json               # harus memuat nomor client
+pm2 logs sentinel-wa-bot --lines 30 --nostream | grep -E "Terhubung|belum tertaut|tujuan alert"
+```
+
+Yang **harus** muncul di log: `[gateway] 🚀 Terhubung ke WhatsApp!`.
+Kalau yang muncul `[Init] ⚠️  Bot utama belum tertaut.`, baru sesinya benar-benar
+hilang dan perlu pairing ulang.
+
+### Penyebab sebenarnya: WhatsApp memakai LID
+
+WhatsApp sudah migrasi ke **LID** (identitas anonim per-perangkat). Pesan
+masuk dari client sekarang datang sebagai `136747530891451@lid`, **bukan**
+`6281236405859@s.whatsapp.net`. Log gateway akan menunjukkan:
+
+```
+[Gateway] 📩 Pesan masuk dari LID: 136747530891451@lid | fromMe: false | text: "hi"
+```
+
+Bot utama memantau semua chat yang masuk ke nomornya, lalu meneruskan ke Core
+dengan `sender_id` yang **harus berupa nomor client**, karena Core memakai
+`sender_id` itu sebagai **tujuan kirim alert** (`main.py: send_alert_to_user`).
+
+Bug lama: `sender_id` diisi `sessionKey`, yang untuk bot utama bernilai literal
+`"gateway"` — bukan nomor telepon. Akibatnya alert dikirim ke tujuan yang tidak
+ada. Bot tetap menandai pesan client `READ`, sehingga gejalanya menyesatkan:
+**terlihat sudah diproses, padahal alertnya tidak pernah sampai.**
+
+Sekarang aturannya:
+
+| Client tertaut | Perilaku |
+|---|---|
+| tepat 1 | pakai nomor itu — tidak ada ambiguitas |
+| lebih dari 1 | cari nomor yang cocok dengan pengirim; tidak cocok → **tidak dikirim**, dicatat di log |
+| 0 | **tidak dikirim**, dicatat di log |
+
+Bot **tidak menebak**. Tanpa pemetaan LID → nomor yang andal, menebak berarti
+mengirim ancaman milik satu orang ke nomor orang lain. Lebih baik laporannya
+hilang disertai peringatan di log daripada bocor ke orang yang salah.
+
+Log yang menandakan masalah ini:
+```
+[gateway] ⚠️  Link/file terdeteksi dari X, TAPI tujuan alert tidak dapat
+ditentukan (client tertaut: N). Tidak dikirim ke Core — ...
+```
+
+Kalau muncul, artinya `wa_active_users.json` kosong atau isinya tidak cocok
+dengan pengirim. Perbaikannya `/startSentinel <nomor>` dari HP, bukan pairing QR.
+
+---
+
 ## 9. Kalau ada yang aneh
 
 | Gejala | Kemungkinan | Cek |
@@ -417,6 +480,7 @@ Kalau 4 muncul tapi 5 tidak, masalahnya di `/api/send-message` — cek
 | Boot mati: `No module named 'fastapi'` | venv tidak aktif | `source venv/bin/activate` |
 | `{"status":"ok"}` tapi tidak ada log | BackgroundTasks tidak jalan | Lihat §8 |
 | Core jalan, alert tidak sampai | API key beda antar `.env` | Bandingkan `SENTINEL_WEBHOOK_API_KEY` |
+| Bot terlihat "belum tertaut" padahal `creds.json` ada | Pesan client diakses lewat LID, bukan nomor | Log gateway: `Pesan masuk dari LID: ...@lid`. Kalau muncul `TAPI tujuan alert tidak dapat ditentukan`, lihat §8c |
 | Gateway tidak bisa connect WA | Sesi hilang / dipakai proses lain | `instances: 1`, cek `auth_info_baileys/` |
 | Pairing kode 8 char ditolak | `companionPlatformId` bukan 1 | Log boot, lalu `TROUBLESHOOTING-pairing.md` |
 | Agent selalu `SUSPICIOUS`, tak pernah `MALICIOUS` | `GOOGLE_SAFEBROWSING_API_KEY` kosong | §5 |

@@ -1091,29 +1091,58 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
             }
           }
 
-          // Laporan ditujukan ke PEMILIK chat ini saja (`sessionKey`), bukan ke
-          // semua client tertaut. Sentinel Core memakai sender_id ini sebagai
-          // tujuan alert (main.py: send_alert_to_user -> /api/send-message), jadi
-          // mengirim ke semua activeUsers berarti tiap client menerima bocoran
-          // ancaman milik nomor orang lain.
-          const reportTarget = sessionKey;
+          // Tujuan alert = NOMOR CLIENT, bukan `sessionKey`.
+          //
+          // BUG yang diperbaiki di sini: `sessionKey` untuk bot utama bernilai
+          // literal "gateway" (lihat createSession(GATEWAY_KEY, true) di bawah),
+          // BUKAN nomor telepon. Sentinel Core memakai `sender_id` sebagai
+          // TUJUAN KIRIM (main.py: send_alert_to_user -> /api/send-message), jadi
+          // mengirim "gateway" membuat alert tidak pernah sampai ke siapa pun —
+          // sementara bot tetap menandai pesan client READ, sehingga terlihat
+          // seperti sudah diproses padahal alertnya hilang.
+          //
+          // Aturan pemilihan (keputusan user): kalau client tertaut HANYA SATU,
+          // tidak ada ambiguitas — pakai nomor itu. Kalau lebih dari satu, kita
+          // TIDAK menebak: tanpa pemetaan LID -> nomor yang andal, menebak
+          // berarti mengirim ancaman milik orang lain ke nomor yang salah.
+          // Lebih baik tidak mengirim dan mencatatnya di log.
+          let reportTarget = null;
+          if (activeUsers.length === 1) {
+            reportTarget = activeUsers[0];
+          } else if (activeUsers.length > 1) {
+            const cocok = activeUsers.find(
+              (u) => u && (sender_id.includes(u) || String(u) === sessionKey),
+            );
+            reportTarget = cocok || null;
+          }
 
-          console.log(
-            `[${sessionKey}] Terdeteksi link/file dari: ${senderName}`,
-          );
+          if (!reportTarget) {
+            console.warn(
+              `[${sessionKey}] ⚠️  Link/file terdeteksi dari ${senderName}, ` +
+                `TAPI tujuan alert tidak dapat ditentukan ` +
+                `(client tertaut: ${activeUsers.length}). ` +
+                `Tidak dikirim ke Core — laporannya akan hilang tanpa jejak ` +
+                `kalau diteruskan dengan sender_id yang salah.`,
+            );
+          } else {
+            console.log(
+              `[${sessionKey}] Terdeteksi link/file dari: ${senderName} ` +
+                `(laporan untuk ${reportTarget})`,
+            );
 
-          await axios.post(
-            SENTINEL_API_URL,
-            {
-              sender_id: reportTarget,
-              platform: "whatsapp",
-              urls: urls,
-              file_path: file_path,
-              original_sender: senderName,
-              original_message: text,
-            },
-            { headers: { "X-API-Key": CORE_API_KEY } },
-          );
+            await axios.post(
+              SENTINEL_API_URL,
+              {
+                sender_id: reportTarget,
+                platform: "whatsapp",
+                urls: urls,
+                file_path: file_path,
+                original_sender: senderName,
+                original_message: text,
+              },
+              { headers: { "X-API-Key": CORE_API_KEY } },
+            );
+          }
         } catch (err) {
           console.error(
             `[${sessionKey}] Error post ke Sentinel Core:`,
@@ -1124,7 +1153,19 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
         // [P3] Obrolan Interaktif — HANYA untuk pesan yang bot kirim sendiri
         // (Self-Chat), supaya percakapan pribadi client tidak ikut dikirim ke AI.
         const selfJid = jidNormalizedUser(sock.user.id);
-        if (isFromMe && sender_id === selfJid) {
+        // Jangan pakai `selfJid` sebagai cadangan sender_id: itu JID bot
+        // sendiri (mis. 6287764286090@s.whatsapp.net), bukan nomor client yang
+        // menautkan. Core memakai sender_id sebagai tujuan balasan, jadi
+        // cadangan itu akan mengirim balasan ke bot sendiri dan tidak pernah
+        // sampai ke user.
+        const chatTarget = activeUsers[0] || null;
+        if (isFromMe && sender_id === selfJid && !chatTarget) {
+          console.warn(
+            `[${sessionKey}] ⚠️  Self-chat terdeteksi tapi tidak ada client ` +
+              `tertaut — chat interaktif dilewati (balasannya tidak akan ` +
+              `sampai ke user).`,
+          );
+        } else if (isFromMe && sender_id === selfJid) {
           try {
             console.log(
               `[${sessionKey}] Teks biasa terdeteksi di Self-Chat, mengirim ke AI Interaktif...`,
@@ -1132,7 +1173,7 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
             await axios.post(
               "http://127.0.0.1:8000/webhook/chat",
               {
-                sender_id: activeUsers[0] || selfJid,
+                sender_id: chatTarget,
                 platform: "whatsapp",
                 message: text,
                 msg_id: msg.key.id,
