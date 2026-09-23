@@ -38,6 +38,15 @@ jobs:
   tunggu-ci:
     name: Tunggu CI lulus
     runs-on: ubuntu-latest
+    permissions:
+      # WAJIB. Tanpa blok ini, `secrets.GITHUB_TOKEN` hanya punya scope default
+      # yang TIDAK mencakup pembacaan check run, dan `wait-on-check-action`
+      # gagal dengan:
+      #   403 - Resource not accessible by integration
+      #     GET /repos/.../commits/<sha>/check-runs
+      # Ini scope baca saja — tidak memberi kemampuan menulis apa pun.
+      checks: read
+      actions: read
     steps:
       - name: Tunggu workflow CI pada commit ini
         uses: lewagon/wait-on-check-action@v1.3.4
