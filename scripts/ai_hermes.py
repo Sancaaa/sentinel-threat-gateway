@@ -358,7 +358,22 @@ def generate_hermes_alert(scan_result_json: dict = None, chat_history: list = No
         return response.choices[0].message.content.strip()
 
     except Exception as e:
-        return f"🚨 SENTINEL ALERT: Sistem AI mengalami gangguan total! {e}"
+        # JANGAN kirim detail exception ke user.
+        #
+        # Terbukti terjadi: DeepSeek membalas "Authentication Fails, Your api
+        # key: **443d is invalid" — potongan kunci API ikut terkirim ke pesan
+        # WhatsApp client DAN tersimpan di log PM2. Kunci API tidak boleh
+        # pernah muncul di pesan error, apalagi di pesan yang dikirim ke
+        # orang lain.
+        #
+        # Detail aslinya tetap dicetak ke log server supaya bisa didiagnosis.
+        _log(f"      [Hermes] ❌ Gagal total: {type(e).__name__}: {e}")
+        return (
+            "⚠️ SENTINEL: Layanan analisis AI sedang tidak tersedia, jadi pesan "
+            "ini TIDAK dapat diverifikasi otomatis.\n\n"
+            "Hasil pemindaian otomatis tetap tercatat. Perlakukan lampiran/tautan "
+            "terakhir dengan hati-hati sampai analisis tersedia kembali."
+        )
 
 
 def _call_llm(messages: list, max_tokens: int = 500, tools: list = None):
@@ -783,12 +798,16 @@ def run_hermes_agent(
         }
 
     except Exception as e:
-        print(f"      [HERMES] ❌ Agent gagal: {e}")
+        # Detail mentah HANYA ke log server — bisa memuat potongan kunci API.
+        # Teks `reason` tetap disimpan untuk diagnosis internal, tapi `alert`
+        # tidak pernah memuatnya.
+        _log(f"      [HERMES] ❌ Agent gagal: {type(e).__name__}: {e}")
         print(f"      [HERMES] Beralih ke jalur laporan lama (fallback).")
         return {
             "ok": False,
             "alert": generate_hermes_alert(fallback_scan_json) if fallback_scan_json else
-                     f"🚨 SENTINEL ALERT: Agent Hermes gagal: {e}",
+                     ("⚠️ SENTINEL: Analisis AI tidak tersedia. Perlakukan "
+                      "lampiran/tautan terakhir dengan hati-hati."),
             "status": None,
             "reason": str(e),
             "trace": trace,
