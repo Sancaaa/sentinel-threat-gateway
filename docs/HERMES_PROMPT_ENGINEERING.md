@@ -191,7 +191,7 @@ def generate_hermes_alert(scan_result_json: dict) -> str:
 # 🤖 Mode Agent — Hermes yang Menyelidiki
 
 **Berkas:** `scripts/ai_hermes.py` (`run_hermes_agent`), `scripts/hermes_tools.py`
-**Uji:** `python scripts/test_hermes_agent.py` (tanpa API, 10 uji)
+**Uji:** `python scripts/test_hermes_agent.py` (tanpa API, 16 uji)
 
 ## Kenapa mode ini ada
 

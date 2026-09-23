@@ -1,0 +1,124 @@
+name: CI — Uji Sentinel
+
+# Kenapa CI ini ada.
+#
+# Sebelumnya repo hanya punya `deploy.yml`: setiap push ke main langsung
+# mendeploy ke server, TANPA menjalankan satu pun test. Deploy dinyatakan
+# "sukses" selama SSH tidak error — jadi kode yang gagal uji tetap bisa
+# mendarat di server lomba tanpa ada yang tahu.
+#
+# Workflow ini memisahkan "apakah kodenya benar" dari "apakah kodenya sampai
+# ke server". Deploy hanya jalan setelah ini lulus.
+#
+# PENTING — dua suite di sini MEMBUTUHKAN API key, bukan sekadar stok:
+#   - test_hermes_agent  : ada guard "tanpa API key -> langsung fallback",
+#                          jadi tanpa key uji loop agent-nya lolos palsu.
+#   - test_alert_delivery: stub-nya membaca TELEGRAM_BOT_TOKEN asli.
+# Tanpa secrets di bawah, CI akan gagal karena environment belum lengkap —
+# bukan karena kodenya salah. Itu kegagalan yang jujur, biarkan saja.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Uji tanpa API key
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Pasang dependensi
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # Diurutkan dari yang paling murah dan paling menentukan. Kalau ada
+      # kredensial yang ikut ter-commit, kita ingin tahu SEBELUM uji lain
+      # berjalan — dan sebelum deploy apa pun terjadi.
+      - name: Uji tidak ada kredensial bocor
+        run: python scripts/test_no_secret_leak.py
+
+      - name: Uji tiga-keadaan VirusTotal
+        run: python scripts/test_vt_states.py
+
+      - name: Uji micro-script
+        run: python scripts/test_micro_scripts.py
+
+  test-berapi:
+    name: Uji yang butuh API key
+    runs-on: ubuntu-latest
+    # PR dari fork tidak mendapat secrets. Job ini dilewati (bukan gagal)
+    # supaya kontribusi luar tidak memblokir CI karena sebab yang bukan
+    # salah mereka.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Pasang dependensi
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Tulis .env dari secrets
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          GOOGLE_SAFEBROWSING_API_KEY: ${{ secrets.GOOGLE_SAFEBROWSING_API_KEY }}
+          VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+          SENTINEL_WEBHOOK_API_KEY: "kunci-uji-ci-bukan-produksi"
+        run: |
+          # Nilai TIDAK pernah dicetak. Kalau ada yang kosong, kita laporkan
+          # NAMANYA saja, bukan isinya.
+          hilang=""
+          for n in DEEPSEEK_API_KEY TELEGRAM_BOT_TOKEN GOOGLE_SAFEBROWSING_API_KEY VIRUSTOTAL_API_KEY; do
+            eval "v=\$$n"
+            if [ -z "$v" ]; then hilang="$hilang $n"; fi
+          done
+          if [ -n "$hilang" ]; then
+            echo "::error::Secret berikut belum diset di repo ini:$hilang"
+            echo "Set di: Settings -> Secrets and variables -> Actions"
+            exit 1
+          fi
+          # `umask 077` supaya .env tidak pernah sempat berstatus world-readable.
+          umask 077
+          {
+            echo "DEEPSEEK_API_KEY=$DEEPSEEK_API_KEY"
+            echo "TELEGRAM_BOT_TOKEN=$TELEGRAM_BOT_TOKEN"
+            echo "GOOGLE_SAFEBROWSING_API_KEY=$GOOGLE_SAFEBROWSING_API_KEY"
+            echo "VIRUSTOTAL_API_KEY=$VIRUSTOTAL_API_KEY"
+            echo "SENTINEL_WEBHOOK_API_KEY=$SENTINEL_WEBHOOK_API_KEY"
+          } > .env
+          echo ".env ditulis ($(wc -l < .env) baris)"
+
+      - name: Uji loop agent Hermes
+        run: python scripts/test_hermes_agent.py
+
+      - name: Uji pengiriman alert
+        run: python scripts/test_alert_delivery.py
+
+      # Selalu jalan, bahkan kalau uji di atas gagal — supaya kita tetap tahu
+      # apakah kode di commit ini benar-benar layak jalan di server.
+      - name: Verifikasi deploy (penanda kode + tool sungguhan)
+        if: always()
+        run: python scripts/verify_deploy.py
+
+      # .env berisi kunci sungguhan. Runner GitHub dibuang setelah job selesai,
+      # tapi menghapusnya eksplisit membuat niatnya jelas dan melindungi kalau
+      # suatu saat runner dipakai ulang.
+      - name: Hapus .env
+        if: always()
+        run: rm -f .env

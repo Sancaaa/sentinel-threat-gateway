@@ -80,17 +80,32 @@ opsional** kalau ingin OSINT serta intelijen domain berfungsi:
 | `python-whois` | `whois_lookup` | tool umur domain mati — padahal ini bukti phishing paling kuat yang tersedia |
 
 Ketiganya sudah ada di `requirements.txt`, jadi `pip install -r requirements.txt`
-sudah cukup. Verifikasi cepat setelah deploy:
+sudah cukup. Verifikasi setelah deploy dengan skrip pemeriksa:
 
 ```bash
-python -c "
-from scripts.hermes_tools import call_tool, get_tool_schemas
-print('tool:', [s['function']['name'] for s in get_tool_schemas()])
-print(call_tool('dns_lookup', {'domain': 'google.com'}).get('ok'))
-print(call_tool('osint_search', {'query': 'phishing test'}).get('penyedia'))
-"
-# Harapan: 7 tool, lalu True, lalu 'ddgs'
+python scripts/verify_deploy.py
 ```
+
+Skrip ini memeriksa dependensi, memastikan kode yang jalan **memang versi
+terbaru** (bukan kode lama yang tertinggal), lalu menguji perilaku tiap tool
+sungguhan — termasuk bahwa Safe Browsing benar-benar mendeteksi, bukan sekadar
+"selalu balas bersih". Harapan akhirnya:
+
+```
+HASIL: SEMUA 17 PEMERIKSAAN LULUS — deploy sudah benar
+```
+
+> **Kenapa perlu skrip terpisah.** Log boot uvicorn **identik** antara kode lama
+> dan kode baru (`Application startup complete` selalu sama). Jadi "server
+> hidup" tidak membuktikan apa pun soal versi kode. Skrip ini memeriksa penanda
+> yang hanya ada di kode baru.
+
+> **Catatan terminal Windows.** Modul `ai_hermes` memaksa stdout/stderr ke UTF-8
+> saat diimpor, karena terminal Windows default (cp1252) tidak bisa mencetak
+> emoji di log. Tanpa itu, log OSINT akan melempar `UnicodeEncodeError` **di
+> dalam `try` penyelamat kegagalan** — sehingga OSINT yang berhasil dilaporkan
+> sebagai "semua penyedia gagal". Di server Linux masalah ini tidak pernah
+> muncul.
 
 > Kalau `osint_search` melaporkan `penyedia: scraping-html`, artinya `ddgs`
 > tidak terpasang dan sistem jatuh ke cadangan yang rapuh — pasang `ddgs`.
@@ -195,6 +210,60 @@ Kalau folder sesi hilang, tiap client harus `/startSentinel <nomor>` ulang.
 
 ---
 
+## 6b. CI/CD otomatis (GitHub Actions)
+
+Repo punya dua workflow di `.github/workflows/`:
+
+| Berkas | Jalan kapan | Isi |
+|---|---|---|
+| `ci.yml` | tiap push & PR ke `main` | menjalankan semua suite uji |
+| `deploy.yml` | tiap push ke `main`, **hanya setelah `ci.yml` lulus** | `git pull` + restart PM2 di server |
+
+### Secrets yang wajib diset
+
+Buka **Settings → Secrets and variables → Actions**, lalu tambahkan. Tanpa
+ini `ci.yml` **gagal** — bukan karena kode salah, tapi karena environment-nya
+belum lengkap:
+
+| Secret | Dipakai uji | Kalau kosong |
+|---|---|---|
+| `DEEPSEEK_API_KEY` | `test_hermes_agent` | uji loop agent lolos palsu (guard "tanpa key → fallback") |
+| `TELEGRAM_BOT_TOKEN` | `test_alert_delivery` | stub Telegram membaca token asli |
+| `GOOGLE_SAFEBROWSING_API_KEY` | `verify_deploy` | uji "Safe Browsing mendeteksi" gagal |
+| `VIRUSTOTAL_API_KEY` | `verify_deploy` | uji "tidak melempar tanpa key" tetap lolos |
+| `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`, `VPS_PORT` | `deploy.yml` | deploy tidak bisa SSH ke server |
+
+> Untuk `VPS_SSH_KEY`, pakai kunci privat khusus deploy (ed25519 lebih baik
+> dari RSA) — jangan kunci pribadi Anda. Kunci publiknya ditaruh di
+> `~/.ssh/authorized_keys` milik user `VPS_USER` di server.
+
+### Yang dilakukan `deploy.yml`
+
+Urutannya disengaja, dan dua hal ini yang paling penting:
+
+1. `git reset --hard origin/main` — bukan `git pull`. Working tree di server
+   sering punya perubahan lokal (uji coba, konfigurasi) yang membuat `pull`
+   berhenti dengan konflik. Sesi WhatsApp **tidak** tersentuh karena
+   `auth_info_baileys*` ada di `.gitignore`.
+2. **Verifikasi sebelum restart.** Kalau `verify_deploy.py` gagal, server
+   **tidak** direstart — tetap jalan versi lama yang sehat. Merestart dulu
+   lalu memeriksa berarti server bisa mati total dengan versi yang tidak
+   bisa jalan.
+3. Setelah restart, log boot dicetak dan memuat penanda versi kode.
+
+### Kenapa dulu deploy tidak pernah benar-benar jalan
+
+Workflow lama punya empat bug yang membuatnya tidak pernah mendeploy sambil
+tetap melaporkan "sukses": path `/root/...` padahal repo ada di
+`/home/sentinel/...`; nama proses `sentinel-core`/`sentinel-tele` padahal yang
+benar `sentinel-fastapi`/`sentinel-wa-bot`; `sentinel-tele` bahkan memang
+dikomentari di `ecosystem.config.js`; dan tidak ada verifikasi apa pun.
+
+Akibatnya nyata: **server lomba sempat menjalankan kode lama** tanpa ada yang
+tahu, karena "deploy sukses" tidak pernah berarti "kode baru jalan".
+
+---
+
 ## 7. Menjalankan
 
 ### Opsi A — PM2 (disarankan)
@@ -253,7 +322,7 @@ penautan lewat kode 8 karakter akan ditolak. Lihat
 ### Uji ujung-ke-ujung
 
 ```bash
-# Hermes agent (tanpa API, 11 uji)
+# Hermes agent (tanpa API, 16 uji)
 source venv/bin/activate
 python scripts/test_hermes_agent.py
 

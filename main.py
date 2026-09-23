@@ -16,11 +16,20 @@ from scripts.dom_phishing_detector import analyze_url_heuristics
 from scripts.safebrowsing_client import check_url_safebrowsing
 from scripts.ai_hermes import generate_hermes_alert, run_hermes_agent
 
+# Penanda versi kode. Muncul di log startup DAN di baris [Lapis 5], supaya
+# "apakah kode baru sudah jalan di server?" bisa dijawab dari log saja —
+# tanpa perlu menjalankan skrip apa pun di server.
+_KODE_VERSI = "agent-2026-09-23"
+
 app = FastAPI(title="SENTINEL Core Pipeline")
 
 # [C2 FIX] Webhook API Key — diambil dari environment variable.
 # Harus diset di .env, akan menolak semua request jika tidak diset.
 WEBHOOK_API_KEY = os.getenv("SENTINEL_WEBHOOK_API_KEY", "")
+
+print(f"[Boot] SENTINEL Core Pipeline — kode versi {_KODE_VERSI}")
+if not WEBHOOK_API_KEY:
+    print("[Boot] ⚠️ SENTINEL_WEBHOOK_API_KEY KOSONG — semua request akan ditolak 401.")
 
 # [C3 FIX] Direktori karantina yang diizinkan untuk file_path.
 # Semua file_path yang masuk via webhook HARUS berada di dalam direktori ini.
@@ -428,7 +437,12 @@ async def process_threat_pipeline(
         # sendiri untuk memverifikasi. Ia tidak menggantikan keputusan
         # deterministik di atas — ia hanya bisa MENAIKKAN status ke SUSPICIOUS,
         # tidak pernah menurunkannya, dan tidak pernah memvonis "berbahaya".
-        print("[Lapis 5] Hermes agent menyelidiki...")
+        # Kode LAMA mencetak "[Lapis 5] Memanggil DeepSeek AI (Hermes)..." di
+        # sini. Baris ini sengaja dinamai berbeda: log boot uvicorn identik
+        # antara versi lama dan baru, jadi baris inilah satu-satunya penanda di
+        # log yang membuktikan Hermes benar-benar dipanggil sebagai AGENT
+        # (dengan tool), bukan sekadar formatter sekali jalan.
+        print(f"[Lapis 5] Hermes agent menyelidiki... (kode {_KODE_VERSI})")
         agent_result = run_hermes_agent(
             {
                 "scan_id": scan_id,

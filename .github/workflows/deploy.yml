@@ -1,12 +1,56 @@
-name: Deploy Sentinel to VPS
+name: Deploy Sentinel ke VPS
+
+# Deploy hanya berjalan kalau CI lulus. Lihat ci.yml.
+#
+# Sebelumnya workflow ini langsung deploy di setiap push TANPA menjalankan
+# test apa pun, dan punya empat bug yang membuatnya tidak pernah benar-benar
+# mendeploy — sambil tetap melaporkan "sukses":
+#
+#   1. `cd /root/sentinel-threat-gateway` — di server repo ada di
+#      /home/sentinel/sentinel-threat-gateway. Direktori /root/... tidak ada,
+#      jadi `git pull` gagal dan seluruh skrip berhenti di baris itu.
+#   2. `pm2 restart sentinel-core` / `sentinel-tele` — nama proses yang benar
+#      (dari ecosystem.config.js) adalah `sentinel-fastapi` dan
+#      `sentinel-wa-bot`. Ketiganya gagal dengan "process not found".
+#   3. `sentinel-tele` memang sengaja dikomentari di ecosystem.config.js —
+#      merestart-nya SELALU error.
+#   4. Tidak ada verifikasi. Deploy dianggap berhasil selama SSH tidak
+#      melempar error, padahal bisa "berhasil" sambil menjalankan kode lama.
+#
+# Pelajaran dari kejadian nyata: server lomba sempat menjalankan kode LAMA
+# berhari-hari karena tidak ada satu pun pemeriksaan yang membuktikan versi
+# kode yang berjalan. Langkah verifikasi di bawah ada untuk itu.
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  # Dua deploy yang berjalan bersamaan akan saling menimpa `git pull` dan
+  # meninggalkan working tree dalam keadaan setengah tercampur.
+  group: deploy-production
+  cancel-in-progress: false
 
 jobs:
+  # Gerbang: tunggu CI selesai dulu. Tanpa ini, push yang memecahkan test
+  # tetap akan mendeploy.
+  tunggu-ci:
+    name: Tunggu CI lulus
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tunggu workflow CI pada commit ini
+        uses: lewagon/wait-on-check-action@v1.3.4
+        with:
+          ref: ${{ github.sha }}
+          check-name: "Uji tanpa API key"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          wait-interval: 10
+          allowed-conclusions: success
+
   deploy:
+    name: Deploy ke VPS
+    needs: tunggu-ci
     runs-on: ubuntu-latest
     steps:
       - name: Deploy via SSH
@@ -16,21 +60,67 @@ jobs:
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
           port: ${{ secrets.VPS_PORT }}
+          # Berhenti di perintah pertama yang gagal. Tanpa ini, `git pull` yang
+          # gagal tetap diikuti restart PM2 — sinyal sukses yang menyesatkan.
+          script_stop: true
+          command_timeout: 10m
           script: |
-            cd /root/sentinel-threat-gateway
+            set -e
 
-            git pull origin main
+            cd "$HOME/sentinel-threat-gateway"
 
+            echo "=== Sebelum: $(git rev-parse --short HEAD) ==="
+
+            # Kredensial WhatsApp hidup harus SELAMAT dari git pull. Kalau
+            # sampai hilang, tiap client harus pairing ulang lewat QR —
+            # tidak bisa dilakukan saat lomba berjalan.
+            git stash list >/dev/null 2>&1 || true
+            if ! git diff --quiet -- wa_gateway/auth_info_baileys* 2>/dev/null; then
+              echo "PERINGATAN: sesi WhatsApp punya perubahan lokal."
+            fi
+
+            git fetch --prune origin main
+            git reset --hard origin/main
+            echo "=== Sesudah: $(git rev-parse --short HEAD) ==="
+
+            # Dependensi Python. Ada tiga paket baru (ddgs, dnspython,
+            # python-whois) yang wajib untuk tool agent Hermes.
+            if [ ! -d venv ]; then
+              echo "venv tidak ada — membuat baru."
+              python3 -m venv venv
+            fi
+            ./venv/bin/pip install --quiet --upgrade pip
+            ./venv/bin/pip install --quiet -r requirements.txt
+
+            # Dependensi Node untuk gateway WhatsApp.
             cd wa_gateway
-            npm install
+            npm ci --no-audit --no-fund
             cd ..
 
-            source venv/bin/activate
-            pip install -r requirements.txt
+            # VERIFIKASI SEBELUM RESTART.
+            #
+            # Urutannya disengaja: kalau kodenya rusak, kita ingin tahu
+            # SEMENTARA server masih menjalankan versi lama yang sehat.
+            # Merestart dulu lalu memeriksa berarti server bisa mati total
+            # dengan versi yang tidak bisa jalan.
+            echo "=== Verifikasi kode ==="
+            if ! ./venv/bin/python scripts/verify_deploy.py; then
+              echo "::error::Verifikasi GAGAL — server TIDAK direstart, masih jalan versi lama."
+              exit 1
+            fi
 
-
+            echo "=== Restart PM2 ==="
+            # Nama harus cocok dengan ecosystem.config.js.
+            pm2 restart sentinel-fastapi
             pm2 restart sentinel-wa-bot
-            pm2 restart sentinel-core
-            pm2 restart sentinel-tele
-
             pm2 save
+
+            # Log boot memuat penanda versi kode. Ini yang membedakan "server
+            # hidup" dari "kode baru benar-benar jalan" — pelajaran dari
+            # kejadian server menjalankan kode lama tanpa ketahuan.
+            echo "=== Menunggu boot ==="
+            sleep 8
+            pm2 logs sentinel-fastapi --lines 30 --nostream | grep -E "\[Boot\]|Uvicorn running|Error|Traceback" || true
+
+            echo "=== Status ==="
+            pm2 list

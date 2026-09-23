@@ -1,9 +1,40 @@
 import os
 import re
 import json
+import sys
 import requests
 from bs4 import BeautifulSoup
 from openai import OpenAI
+
+# Terminal Windows default memakai cp1252, dan setiap `print()` berisi emoji di
+# file ini akan MELEMPAR UnicodeEncodeError. Karena semua `print` ada di dalam
+# `try` yang menyelamatkan kegagalan, error cetak itu berubah menjadi kegagalan
+# tool — OSINT yang sebenarnya berhasil dilaporkan sebagai "semua penyedia
+# gagal". Di server Linux (UTF-8) masalah ini tidak pernah muncul, jadi jauh
+# lebih baik dinetralkan di sini daripada menambah try/except di tiap print.
+for _aliran in (sys.stdout, sys.stderr):
+    if hasattr(_aliran, "reconfigure"):
+        try:
+            _aliran.reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
+def _log(pesan: str) -> None:
+    """
+    Mencetak log yang TIDAK PERNAH boleh menggagalkan pemanggilnya.
+
+    Kenapa bukan `print` biasa: semua pemanggilan `_log` di file ini berada di
+    dalam `try` yang menyelamatkan kegagalan tool. Kalau pencetakan log melempar
+    (terminal non-UTF-8, stdout tertutup, pipe putus saat pm2 restart), `except`
+    di atasnya akan menangkapnya dan mengubahnya menjadi *kegagalan tool* —
+    OSINT yang sebenarnya berhasil akan dilaporkan sebagai "semua penyedia
+    gagal". Log tidak boleh punya kuasa sebesar itu.
+    """
+    try:
+        print(pesan)
+    except Exception:
+        pass
 
 # Prompt sesuai dokumen HERMES_PROMPT_ENGINEERING.md
 SYSTEM_PROMPT = """Anda adalah "HERMES" - Modul Intelijen & Respon Darurat dari SENTINEL Threat Gateway.
@@ -70,7 +101,7 @@ def _osint_via_ddgs(query: str, max_results: int = 3) -> str:
     if not baris:
         return OSINT_KOSONG
 
-    print(f"      [OSINT] ✅ {len(baris)} hasil dari ddgs (DuckDuckGo API internal).")
+    _log(f"      [OSINT] ✅ {len(baris)} hasil dari ddgs (DuckDuckGo API internal).")
     return "\n".join(baris)
 
 
@@ -109,7 +140,7 @@ def _osint_via_scraping(query: str, max_results: int = 3) -> str:
     if not results:
         return OSINT_KOSONG
 
-    print(f"      [OSINT] ✅ {len(results)} snippet dari scraping HTML (cadangan).")
+    _log(f"      [OSINT] ✅ {len(results)} snippet dari scraping HTML (cadangan).")
     return "\n".join(results)
 
 
@@ -144,7 +175,7 @@ def perform_osint_search_detail(query: str) -> dict:
         return {"hasil": OSINT_KOSONG, "penyedia": None,
                 "dicoba": [("validasi", "query kosong")]}
 
-    print(f"      [OSINT] Mencari informasi publik untuk: \"{query}\"")
+    _log(f"      [OSINT] Mencari informasi publik untuk: \"{query}\"")
 
     penyedia = [
         ("ddgs", _osint_via_ddgs),
@@ -157,11 +188,11 @@ def perform_osint_search_detail(query: str) -> dict:
             hasil = fungsi(query)
         except ImportError as e:
             dicoba.append((nama, f"pustaka tidak terpasang: {e}"))
-            print(f"      [OSINT] ⚠️ {nama} tidak tersedia: {e}")
+            _log(f"      [OSINT] ⚠️ {nama} tidak tersedia: {e}")
             continue
         except Exception as e:
             dicoba.append((nama, f"{type(e).__name__}: {str(e)[:160]}"))
-            print(f"      [OSINT] ⚠️ {nama} gagal: {type(e).__name__}: {str(e)[:160]}")
+            _log(f"      [OSINT] ⚠️ {nama} gagal: {type(e).__name__}: {str(e)[:160]}")
             continue
 
         # Penyedia yang menjawab "tidak ada hasil" tetap dianggap berhasil
@@ -171,7 +202,7 @@ def perform_osint_search_detail(query: str) -> dict:
             return {"hasil": hasil, "penyedia": nama, "dicoba": dicoba}
         return {"hasil": OSINT_KOSONG, "penyedia": nama, "dicoba": dicoba}
 
-    print("      [OSINT] ❌ Semua penyedia gagal.")
+    _log("      [OSINT] ❌ Semua penyedia gagal.")
     return {"hasil": OSINT_KOSONG, "penyedia": None, "dicoba": dicoba}
 
 
