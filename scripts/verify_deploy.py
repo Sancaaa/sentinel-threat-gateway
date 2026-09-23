@@ -230,9 +230,12 @@ def main():
     # dijalankan penuh — di situlah kunci GSB memang perlu terbukti hidup,
     # karena tanpa kunci yang jalan agent TIDAK akan pernah mencapai
     # status MALICIOUS.
+    # Di CI: SELALU dilewati, tidak peduli kuncinya ada atau tidak. Kuncinya
+    # dibatasi ke IP/referrer dan IP runner GitHub tidak bisa di-whitelist,
+    # jadi mengujinya dari sini tidak akan pernah bisa berhasil.
     key_gsb = os.environ.get("GOOGLE_SAFEBROWSING_API_KEY", "")
-    if _di_ci() and key_gsb:
-        lewati("safe_browsing (kunci dibatasi, tidak dapat diuji dari CI)",
+    if _di_ci():
+        lewati("safe_browsing (tidak dapat diuji dari CI — kunci dibatasi ke IP)",
                "Agent bergantung pada kunci ini untuk mencapai MALICIOUS — "
                "jalankan skrip ini DI SERVER untuk mengujinya")
     elif not key_gsb:
