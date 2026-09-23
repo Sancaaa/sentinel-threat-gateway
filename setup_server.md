@@ -67,7 +67,35 @@ pip install -r requirements.txt
 ```
 
 `requirements.txt` sudah memuat: `requests`, `beautifulsoup4`, `pypdf`,
-`fastapi`, `uvicorn`, `openai`, `python-dotenv`, `pyTelegramBotAPI`.
+`fastapi`, `uvicorn`, `openai`, `python-dotenv`, `pyTelegramBotAPI`, serta tool
+agent `ddgs`, `dnspython`, dan `python-whois`.
+
+**Wajib — tool agent Hermes.** Tiga paket ini dipakai tool agent dan **bukan
+opsional** kalau ingin OSINT serta intelijen domain berfungsi:
+
+| Paket | Dipakai untuk | Kalau tidak terpasang |
+|---|---|---|
+| `ddgs` | `osint_search` | OSINT mati — dan pencarian HTML DuckDuckGo diblokir dari IP datacenter (balas `202` kosong) |
+| `dnspython` | `dns_lookup` | tool domain untuk cek keberadaan domain mati |
+| `python-whois` | `whois_lookup` | tool umur domain mati — padahal ini bukti phishing paling kuat yang tersedia |
+
+Ketiganya sudah ada di `requirements.txt`, jadi `pip install -r requirements.txt`
+sudah cukup. Verifikasi cepat setelah deploy:
+
+```bash
+python -c "
+from scripts.hermes_tools import call_tool, get_tool_schemas
+print('tool:', [s['function']['name'] for s in get_tool_schemas()])
+print(call_tool('dns_lookup', {'domain': 'google.com'}).get('ok'))
+print(call_tool('osint_search', {'query': 'phishing test'}).get('penyedia'))
+"
+# Harapan: 7 tool, lalu True, lalu 'ddgs'
+```
+
+> Kalau `osint_search` melaporkan `penyedia: scraping-html`, artinya `ddgs`
+> tidak terpasang dan sistem jatuh ke cadangan yang rapuh — pasang `ddgs`.
+> Kalau `penyedia: None`, semua penyedia gagal; **jangan** tafsirkan itu sebagai
+> "domain bersih", dan jangan matikan verifikasi SSL untuk menembusnya.
 
 **Opsional — PyMuPDF.** `scripts/pdf_link_extractor.py` mencoba `pypdf` dulu,
 lalu `fitz` (PyMuPDF), lalu regex mentah. Karena semuanya dibungkus

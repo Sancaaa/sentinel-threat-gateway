@@ -35,54 +35,144 @@ DEEPSEEK_BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
 DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
 
 
-# --- Fungsi Helper: OSINT Web Scraping via DuckDuckGo ---
+# --- Fungsi Helper: OSINT (multi-penyedia) ---
+
+# Pesan ini SENGAJA dipertahankan persis. `hermes_tools.tool_osint_search`
+# mendeteksinya untuk membedakan "pencarian gagal" dari "tidak ada hasil", dan
+# uji regresi ikut memakunya.
+OSINT_KOSONG = "Informasi publik tidak tersedia."
+
+
+def _osint_via_ddgs(query: str, max_results: int = 3) -> str:
+    """
+    Pencarian lewat pustaka `ddgs` (API internal DuckDuckGo).
+
+    Ini penyedia UTAMA, bukan cadangan. Scraping HTML DuckDuckGo
+    (`html.duckduckgo.com`) membalas **HTTP 202** dengan badan kosong saat
+    mendeteksi scraper — dan `raise_for_status()` tidak melempar untuk 202,
+    jadi kegagalannya menyamar sebagai "tidak ada hasil". Terbukti terjadi di
+    server lomba (IP datacenter). `ddgs` memakai API internal sehingga tidak
+    terkena masalah itu.
+    """
+    from ddgs import DDGS
+
+    hasil = DDGS().text(query, max_results=max_results)
+    if not hasil:
+        return OSINT_KOSONG
+
+    baris = []
+    for i, item in enumerate(hasil, 1):
+        judul = (item.get("title") or "").strip()
+        isi = (item.get("body") or "").strip()
+        if judul or isi:
+            baris.append(f"  {i}. {judul} — {isi}" if judul else f"  {i}. {isi}")
+
+    if not baris:
+        return OSINT_KOSONG
+
+    print(f"      [OSINT] ✅ {len(baris)} hasil dari ddgs (DuckDuckGo API internal).")
+    return "\n".join(baris)
+
+
+def _osint_via_scraping(query: str, max_results: int = 3) -> str:
+    """
+    Cadangan terakhir: scraping HTML DuckDuckGo.
+
+    Dipertahankan hanya untuk keadaan darurat (mis. `ddgs` tidak terpasang).
+    Ia rapuh by design: DuckDuckGo secara aktif menghalangi scraping.
+    """
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+    url = f"https://html.duckduckgo.com/html/?q={query}"
+    response = requests.get(url, headers=headers, timeout=5)
+
+    # 202 = tantangan anti-bot DuckDuckGo, BUKAN sukses. Badan responsnya tidak
+    # memuat hasil apa pun, jadi tanpa cek ini kegagalannya akan terbaca sebagai
+    # "domain ini tidak punya jejak publik".
+    if response.status_code == 202:
+        raise RuntimeError(
+            "DuckDuckGo membalas HTTP 202 (tantangan anti-bot) — scraper diblokir"
+        )
+    response.raise_for_status()
+
+    soup = BeautifulSoup(response.text, "html.parser")
+    snippets = soup.find_all("a", class_="result__snippet", limit=max_results)
+
+    results = []
+    for i, snippet in enumerate(snippets, 1):
+        text = snippet.get_text(strip=True)
+        if text:
+            results.append(f"  {i}. {text}")
+
+    if not results:
+        return OSINT_KOSONG
+
+    print(f"      [OSINT] ✅ {len(results)} snippet dari scraping HTML (cadangan).")
+    return "\n".join(results)
+
+
 def perform_osint_search(query: str) -> str:
     """
-    Melakukan pencarian OSINT via DuckDuckGo HTML untuk mendapatkan
-    konteks ancaman real-time dari internet.
+    Mencari konteks ancaman dari internet.
+
+    Mencoba penyedia berurutan dan memakai yang pertama berhasil. Kegagalan
+    SEMUA penyedia mengembalikan `OSINT_KOSONG` — string yang sama seperti
+    "tidak ada hasil", sesuai kontrak lama. Untuk membedakan keduanya, pakai
+    `perform_osint_search_detail()`.
 
     Args:
         query: Kata kunci pencarian (misal: nama malware, CVE, dsb).
 
     Returns:
-        str: Gabungan snippet hasil pencarian (maks 3), atau pesan fallback jika gagal.
+        str: Gabungan snippet hasil pencarian, atau pesan fallback jika gagal.
     """
-    try:
-        print(f"      [OSINT] Mencari informasi publik untuk: \"{query}\"")
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                          "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        }
-        url = f"https://html.duckduckgo.com/html/?q={query}"
-        response = requests.get(url, headers=headers, timeout=5)
-        response.raise_for_status()
+    return perform_osint_search_detail(query)["hasil"]
 
-        soup = BeautifulSoup(response.text, "html.parser")
-        snippets = soup.find_all("a", class_="result__snippet", limit=3)
 
-        if not snippets:
-            print("      [OSINT] Tidak ditemukan snippet hasil pencarian.")
-            return "Informasi publik tidak tersedia."
+def perform_osint_search_detail(query: str) -> dict:
+    """
+    Sama seperti `perform_osint_search`, tetapi melaporkan penyedia mana yang
+    berhasil dan kenapa sisanya gagal.
 
-        results = []
-        for i, snippet in enumerate(snippets, 1):
-            text = snippet.get_text(strip=True)
-            if text:
-                results.append(f"  {i}. {text}")
+    Returns:
+        dict: {"hasil": str, "penyedia": str|None, "dicoba": [(nama, error), ...]}
+              `penyedia` bernilai None kalau SEMUA penyedia gagal.
+    """
+    if not query or not query.strip():
+        return {"hasil": OSINT_KOSONG, "penyedia": None,
+                "dicoba": [("validasi", "query kosong")]}
 
-        if not results:
-            return "Informasi publik tidak tersedia."
+    print(f"      [OSINT] Mencari informasi publik untuk: \"{query}\"")
 
-        osint_text = "\n".join(results)
-        print(f"      [OSINT] ✅ Berhasil mengambil {len(results)} snippet dari DuckDuckGo.")
-        return osint_text
+    penyedia = [
+        ("ddgs", _osint_via_ddgs),
+        ("scraping-html", _osint_via_scraping),
+    ]
+    dicoba = []
 
-    except requests.exceptions.Timeout:
-        print("      [OSINT] ⚠️ Timeout saat mengakses DuckDuckGo (>5 detik).")
-        return "Informasi publik tidak tersedia (timeout)."
-    except Exception as e:
-        print(f"      [OSINT] ⚠️ Gagal melakukan pencarian OSINT: {e}")
-        return "Informasi publik tidak tersedia."
+    for nama, fungsi in penyedia:
+        try:
+            hasil = fungsi(query)
+        except ImportError as e:
+            dicoba.append((nama, f"pustaka tidak terpasang: {e}"))
+            print(f"      [OSINT] ⚠️ {nama} tidak tersedia: {e}")
+            continue
+        except Exception as e:
+            dicoba.append((nama, f"{type(e).__name__}: {str(e)[:160]}"))
+            print(f"      [OSINT] ⚠️ {nama} gagal: {type(e).__name__}: {str(e)[:160]}")
+            continue
+
+        # Penyedia yang menjawab "tidak ada hasil" tetap dianggap berhasil
+        # BERJALAN — hasilnya kosong, bukan gagal. Mencoba penyedia lain tidak
+        # akan mengubah "tidak ada di internet" menjadi "ada".
+        if hasil and hasil != OSINT_KOSONG:
+            return {"hasil": hasil, "penyedia": nama, "dicoba": dicoba}
+        return {"hasil": OSINT_KOSONG, "penyedia": nama, "dicoba": dicoba}
+
+    print("      [OSINT] ❌ Semua penyedia gagal.")
+    return {"hasil": OSINT_KOSONG, "penyedia": None, "dicoba": dicoba}
 
 
 def _extract_threat_keywords(scan_result_json: dict) -> str:
@@ -303,6 +393,22 @@ CARA KERJA:
    halamannya sendiri.
 4. Setelah cukup bukti, BERHENTI memanggil tool dan tulis jawaban akhir.
 
+CARA MEMBACA TOOL DENGAN BENAR:
+- "Tool gagal" BUKAN "tidak ada ancaman". Kalau sebuah tool mengembalikan
+  `ok: false`, artinya pertanyaan itu BELUM TERJAWAB — bukan terjawab "aman".
+  Jangan turunkan kecurigaan berdasarkan tool yang gagal.
+- `whois_lookup` dan `dns_lookup` tidak butuh internet pihak ketiga dan hampir
+  selalu berhasil — pakai keduanya lebih dulu saat menilai domain.
+  * Domain berumur < 30 hari (`domain_baru: true`) adalah sinyal KUAT.
+  * Domain yang mengaku institusi tetapi tidak punya catatan MX adalah janggal.
+  * WHOIS kosong TIDAK berarti domain tidak terdaftar — banyak registry (.xyz,
+    .top) menolak menjawab. Pakai dns_lookup untuk memastikan, jangan simpulkan
+    dari WHOIS yang kosong.
+- `osint_search` bisa gagal total kalau jaringan membatasi mesin pencari. Kalau
+  itu terjadi, lanjutkan dengan tool lain — jangan menganggapnya temuan.
+- Panggil tool yang BERBEDA-BEDA. Memanggil tool yang sudah gagal dengan kalimat
+  query yang diubah tidak akan mengubah hasilnya.
+
 ATURAN KETAT:
 1. FAKTA HANYA DARI TOOL: Jangan mengarang temuan, nama malware, CVE, atau hasil
    deteksi yang tidak dikembalikan tool. Kalau tool gagal, katakan gagal.
@@ -330,7 +436,14 @@ def _summarize_tool_result(name: str, result: dict) -> str:
         sb = result.get("safe_browsing", {})
         if sb.get("is_threat"):
             return f"ANCAMAN: {sb.get('threat_type')}"
-        return sb.get("threat_type") or sb.get("status") or "CLEAN"
+        # `CLEAN` hanya boleh dicetak kalau pemeriksaannya benar-benar terjadi.
+        # Sebelumnya nilai apa pun selain is_threat jatuh ke sini dan tampil
+        # sebagai "CLEAN" — termasuk SKIPPED dan ERROR, sehingga URL yang tidak
+        # pernah diperiksa terlihat seperti sudah diperiksa dan bersih.
+        status = sb.get("status")
+        if status in ("SKIPPED", "ERROR"):
+            return f"TIDAK DIPERIKSA ({status})"
+        return sb.get("threat_type") or "CLEAN"
 
     if name == "url_heuristics":
         h = result.get("heuristics", {})
@@ -403,6 +516,15 @@ def run_hermes_agent(
     """
     from scripts.hermes_tools import get_tool_schemas, call_tool
 
+    # `initial_context` adalah dict, BUKAN string JSON. Kalau pemanggil mengirim
+    # string, `json.dumps` di bawah akan mengubahnya menjadi string yang di-quote
+    # dan di-escape — konteksnya sampai ke LLM dalam bentuk yang sulit dibaca.
+    if isinstance(initial_context, str):
+        try:
+            initial_context = json.loads(initial_context)
+        except json.JSONDecodeError:
+            initial_context = {"catatan": initial_context}
+
     trace = []
     if not PANITIA_API_KEY and not DEEPSEEK_API_KEY:
         return {
@@ -433,6 +555,20 @@ def run_hermes_agent(
     # argumen identik. Tanpa ini, satu penyelidikan bisa membakar kuota API dan
     # waktu hanya untuk pertanyaan yang sama.
     cache = {}
+
+    # Tool yang gagal karena sebab NON-ARGUMEN dianggap mati untuk sisa
+    # penyelidikan. Cache biasa tidak menolong di sini: kuncinya memuat argumen,
+    # jadi LLM yang mengubah sedikit kata pada query akan lolos dari cache dan
+    # memanggil tool mati itu lagi.
+    #
+    # Terbukti saat uji: satu langkah memanggil osint_search tiga kali dengan
+    # tiga rumusan berbeda, padahal DuckDuckGo menolak ketiganya
+    # (SSLCertVerificationError). Ketiganya membakar satu putaran LLM.
+    #
+    # Batas `MAX_ERROR_SAMA` memberi ruang mengoreksi diri kalau kegagalannya
+    # ternyata disebabkan argumen, tanpa membiarkan percobaan tak berujung.
+    MAX_ERROR_SAMA = 2
+    gagal_berulang = {}
 
     try:
         for step in range(1, max_steps + 1):
@@ -494,9 +630,39 @@ def run_hermes_agent(
                         args = {}
                         cache_key = None
                     else:
-                        # sort_keys membuat {"a":1,"b":2} dan {"b":2,"a":1} satu
-                        # kunci cache yang sama.
+                        # Kunci cache TIDAK memuat nama tool, dan itu disengaja:
+                        # semua tool bernama sama dijalankan bergiliran, jadi satu
+                        # kunci cukup unik selama satu langkah.
                         cache_key = (name, json.dumps(args, sort_keys=True))
+
+                        if cache_key not in cache:
+                            # Tolak tool yang sudah terbukti mati. Cek ini harus
+                            # SEBELUM call_tool, kalau tidak percuma.
+                            jumlah_gagal = gagal_berulang.get(name, 0)
+                            if jumlah_gagal >= MAX_ERROR_SAMA:
+                                result = {
+                                    "ok": False,
+                                    "error": (
+                                        f"Tool '{name}' sudah gagal {jumlah_gagal} kali "
+                                        f"dalam penyelidikan ini karena sebab di luar "
+                                        f"argumen. Tool ini dianggap tidak tersedia — "
+                                        f"jangan panggil lagi. Ambil kesimpulan dari "
+                                        f"bukti yang sudah ada."
+                                    ),
+                                    "_tool_unavailable": True,
+                                }
+                                cache_key = None
+                                print(f"      [HERMES] step {step} -> {name}(DIMATIKAN) => {jumlah_gagal}x gagal sebelumnya")
+                                trace.append({
+                                    "step": step, "action": name, "args": args,
+                                    "summary": f"DITOLAK — {name} sudah gagal {jumlah_gagal}x",
+                                })
+                                messages.append({
+                                    "role": "tool",
+                                    "tool_call_id": tc.id,
+                                    "content": json.dumps(result, ensure_ascii=False),
+                                })
+                                continue
 
                 if cache_key is not None:
                     if cache_key in cache:
@@ -508,6 +674,17 @@ def run_hermes_agent(
                         result = call_tool(name, args)
                         cache[cache_key] = result
                         print(f"      [HERMES]            => {_summarize_tool_result(name, result)}")
+
+                        # Hitung kegagalan per tool. Hasil yang benar-benar
+                        # diperiksa tidak pernah dihitung — lihat komentar di
+                        # bawah soal `checked`.
+                        if isinstance(result, dict) and not result.get("ok", True):
+                            bila_diperiksa = (
+                                result.get("checked") is False
+                                or result.get("_tool_unavailable")
+                            )
+                            if not bila_diperiksa:
+                                gagal_berulang[name] = gagal_berulang.get(name, 0) + 1
 
                 trace.append({
                     "step": step,

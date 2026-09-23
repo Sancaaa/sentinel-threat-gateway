@@ -105,30 +105,108 @@ def validate_file_path(file_path: str) -> str:
     return real_path
 
 
-def send_alert_to_user(sender_id: str, platform: str, message: str, msg_id: str = None):
+def send_alert_to_user(sender_id: str, platform: str, message: str, msg_id: str = None) -> dict:
     """
-    Fungsi untuk mem-push notifikasi kembali ke pengguna.
+    Push notifikasi ke pengguna. Mengembalikan dict hasil, TIDAK pernah melempar.
+
+    Kenapa hasilnya dikembalikan dan bukan sekadar dicetak:
+
+    Versi sebelumnya tidak memeriksa status code sama sekali. Selama socket TCP
+    tidak error, pengiriman dianggap berhasil — termasuk saat gateway membalas
+    401 (API key salah) atau 503 (bot utama belum terhubung ke WhatsApp). Jadi
+    analisis berjalan penuh, log terlihat sukses, dan **tidak ada pesan yang
+    sampai ke client** tanpa satu pun tanda kegagalan.
+
+    Untuk lomba ini penting: "alert tidak sampai" adalah kegagalan yang paling
+    terlihat oleh juri, dan sebelumnya gejalanya tidak bisa dibedakan dari sukses.
+
+    Setiap status code diperlakukan berbeda karena tindakan yang dibutuhkan
+    operator berbeda — 401 berarti perbaiki konfigurasi, 503 berarti tunggu bot
+    tersambung, 400 berarti ada bug di pemanggil.
+
+    Returns:
+        dict: {"ok": bool, "status_code": int|None, "error": str|None, "kategori": str}
     """
-    if platform.lower() == "telegram":
-        url = f"https://api.telegram.org/bot{os.getenv('TELEGRAM_BOT_TOKEN')}/sendMessage"
+    platform = (platform or "").lower()
+
+    if platform == "telegram":
+        token = os.getenv("TELEGRAM_BOT_TOKEN")
+        if not token:
+            print("[ALERT GAGAL] TELEGRAM_BOT_TOKEN tidak diset — pesan tidak dikirim.")
+            return {"ok": False, "status_code": None, "kategori": "konfigurasi",
+                    "error": "TELEGRAM_BOT_TOKEN tidak diset"}
+
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
         payload = {"chat_id": sender_id, "text": message, "parse_mode": "Markdown"}
         if msg_id:
             payload["reply_to_message_id"] = msg_id
         try:
-            requests.post(url, json=payload, timeout=10)
+            resp = requests.post(url, json=payload, timeout=10)
         except Exception as e:
-            print(f"Gagal mengirim alert ke Telegram: {e}")
-            
-    elif platform.lower() == "whatsapp":
+            print(f"[ALERT GAGAL] Telegram tidak bisa dihubungi: {e}")
+            return {"ok": False, "status_code": None, "kategori": "jaringan", "error": str(e)}
+
+        # Telegram memakai 200 + {"ok": false} untuk kegagalan logis (mis.
+        # chat_id tidak dikenal), jadi status code saja TIDAK cukup — badan
+        # responsnya wajib dibaca. Ini berbeda dari gateway WhatsApp kita yang
+        # memakai status code sungguhan.
+        try:
+            body = resp.json()
+        except Exception:
+            body = {}
+
+        if resp.status_code == 200 and body.get("ok", True):
+            return {"ok": True, "status_code": 200, "error": None, "kategori": "terkirim"}
+
+        detail = body.get("description") or resp.text[:200]
+
+        print(f"[ALERT GAGAL] Telegram menolak (HTTP {resp.status_code}): {detail}")
+        return {"ok": False, "status_code": resp.status_code, "kategori": "ditolak",
+                "error": detail}
+
+    elif platform == "whatsapp":
         wa_url = "http://127.0.0.1:3000/api/send-message"
         payload = {"number": sender_id, "message": message}
         if msg_id:
             payload["quote_id"] = msg_id
         try:
             # [C2 FIX] Gunakan header X-API-Key untuk autentikasi ke WA Gateway
-            requests.post(wa_url, json=payload, headers={"X-API-Key": WEBHOOK_API_KEY}, timeout=10)
+            resp = requests.post(wa_url, json=payload,
+                                 headers={"X-API-Key": WEBHOOK_API_KEY}, timeout=10)
         except Exception as e:
-            print(f"Gagal mengirim alert ke WA Gateway: {e}")
+            # Tidak bisa dihubungi sama sekali — hampir selalu berarti gateway
+            # belum jalan. Ini penyebab paling sering "alert tidak sampai".
+            print(f"[ALERT GAGAL] WA Gateway tidak bisa dihubungi di {wa_url}: {e}")
+            print("[ALERT GAGAL]   -> Pastikan gateway jalan di port 3000.")
+            return {"ok": False, "status_code": None, "kategori": "jaringan", "error": str(e)}
+
+        if resp.status_code == 200:
+            return {"ok": True, "status_code": 200, "error": None, "kategori": "terkirim"}
+
+        # Pemetaan status gateway -> tindakan. Lihat wa_gateway/index.js:1157-1205.
+        sebab = {
+            400: "permintaan tidak valid (bug di pemanggil)",
+            401: "API key gateway tidak cocok — periksa SENTINEL_WEBHOOK_API_KEY di kedua .env",
+            503: "bot utama belum terhubung ke WhatsApp — alert tidak mungkin terkirim sekarang",
+            500: "gateway gagal mengirim ke WhatsApp",
+        }.get(resp.status_code, "sebab tidak dikenal")
+
+        body = ""
+        try:
+            body = resp.json().get("error", "")
+        except Exception:
+            body = resp.text[:200]
+
+        print(f"[ALERT GAGAL] WA Gateway menolak (HTTP {resp.status_code}): {sebab}")
+        if body:
+            print(f"[ALERT GAGAL]   -> {body}")
+        return {"ok": False, "status_code": resp.status_code, "kategori": "ditolak",
+                "error": f"{sebab} | {body}"}
+
+    else:
+        print(f"[ALERT GAGAL] Platform '{platform}' tidak dikenal — pesan tidak dikirim.")
+        return {"ok": False, "status_code": None, "kategori": "konfigurasi",
+                "error": f"Platform tidak dikenal: {platform}"}
 
 # Urutan keparahan. Dipakai untuk memutuskan apakah alert dikirim.
 SEVERITY_ORDER = ["SAFE", "SUSPICIOUS", "HIGH", "CRITICAL"]
@@ -236,6 +314,20 @@ async def process_threat_pipeline(
 
                 url_results.append(url_data)
 
+                # `is_threat` tidak ada sama sekali saat Safe Browsing SKIPPED
+                # atau ERROR — dan `gsb_result.get("is_threat")` menghasilkan
+                # None (falsy) untuk keduanya. Jadi "tidak bisa memeriksa" akan
+                # diperlakukan sama dengan "diperiksa, bersih".
+                #
+                # Catat keadaannya secara eksplisit supaya laporan tidak pernah
+                # menyimpulkan "aman" dari pemeriksaan yang tidak pernah terjadi.
+                diperiksa = "is_threat" in gsb_result
+                url_data["safe_browsing_checked"] = diperiksa
+                if not diperiksa:
+                    alasan = gsb_result.get("error") or gsb_result.get("reason") or gsb_result.get("status")
+                    print(f"    [!] Safe Browsing TIDAK memeriksa {url} — {alasan}")
+                    url_data["safe_browsing_unchecked_reason"] = alasan
+
                 if heuristics.get("risk_verdict") == "PHISHING_RISK" or gsb_result.get("is_threat"):
                     is_malicious = True
                 else:
@@ -259,12 +351,32 @@ async def process_threat_pipeline(
             vt_result = check_file_hash_vt(sha256)
             scan_report["threat_findings"]["sha256"] = sha256
 
+            # Tiga keadaan, dan hanya yang pertama boleh disimpulkan:
+            #   checked=True          -> benar-benar diperiksa (ada/tidak ada)
+            #   status ERROR/SKIPPED  -> TIDAK diperiksa; jangan simpulkan apa pun
+            #
+            # Ini penting karena `vt_result.get("found")` bernilai falsy untuk
+            # ketiganya, jadi kegagalan pemeriksaan akan tampak persis seperti
+            # "file belum pernah diindeks" — lalu upload dijalankan dan kuota
+            # terbakar hanya karena API-nya yang bermasalah.
+            vt_diperiksa = vt_result.get("checked", False)
+            scan_report["threat_findings"]["virustotal_checked"] = vt_diperiksa
+            if not vt_diperiksa:
+                scan_report["threat_findings"]["virustotal_unchecked_reason"] = vt_result.get("error")
+                print(f"    [!] VirusTotal TIDAK memeriksa hash ini "
+                      f"({vt_result.get('status')}) — {vt_result.get('error')}")
+
             # --- Tingkat 2: Hermes menilai kelayakan upload SEBELUM dipakai ---
             # Upload ke VT mahal (kuota + waktu tunggu). Hash yang belum dikenal
             # tidak otomatis berarti berbahaya, jadi kita minta Hermes menimbang
             # dulu berdasarkan konteks yang sudah ada. Keputusannya dicatat
             # supaya bisa diaudit, bukan sekadar "dilewati".
-            if not vt_result.get("found"):
+            # Hanya triage + upload kalau hash BENAR-BENAR belum pernah diindeks.
+            # Kalau pemeriksaannya sendiri gagal, upload tidak akan menambah
+            # informasi apa pun — kegagalannya sama (key/kuota/jaringan).
+            if not vt_diperiksa:
+                print("    -> Upload dilewati (VirusTotal tidak bisa diperiksa).")
+            elif not vt_result.get("found"):
                 triage = run_hermes_agent(
                     {
                         "tugas": "triage_upload_virustotal",
@@ -300,6 +412,9 @@ async def process_threat_pipeline(
                     # Anggap mencurigakan jika baru pertama diupload (perlu dianalisa lebih lanjut)
                     if upload_result.get("status") == "SUCCESS":
                         is_malicious = True
+                    else:
+                        print(f"    [!] Upload ke VirusTotal GAGAL "
+                              f"({upload_result.get('status')}) — {upload_result.get('error')}")
             else:
                 scan_report["threat_findings"]["virustotal"] = vt_result
                 if vt_result.get("positives", 0) > 0:
@@ -357,7 +472,16 @@ async def process_threat_pipeline(
             {"role": "assistant", "content": ai_warning}
         ]
 
-        send_alert_to_user(sender_id, platform, ai_warning, msg_id)
+        hasil_kirim = send_alert_to_user(sender_id, platform, ai_warning, msg_id)
+        if not hasil_kirim.get("ok"):
+            # Alert yang tidak sampai berarti seluruh analisis di atas tidak
+            # ada gunanya bagi user. Buat itu terlihat jelas di log, bukan
+            # terkubur sebagai satu baris di antara log pipeline.
+            print(f"[Pipeline] ⚠️  ALERT TIDAK TERKIRIM ke {sender_id} "
+                  f"(kategori: {hasil_kirim.get('kategori')}, "
+                  f"HTTP {hasil_kirim.get('status_code')}) — {hasil_kirim.get('error')}")
+        else:
+            print(f"[Pipeline] ✅ Alert terkirim ke {sender_id}")
 
     except Exception as e:
         print(f"[Pipeline Error] {e}")

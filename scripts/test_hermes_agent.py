@@ -337,30 +337,201 @@ def test_allowed_tools():
 
 def test_osint_gagal_dilaporkan_jujur():
     """
-    perform_osint_search tidak pernah melempar — ia mengembalikan string
-    kegagalan. Tool harus menerjemahkannya jadi ok=False, kalau tidak agent
-    akan membaca "tidak ada informasi" sebagai temuan bahwa domainnya bersih.
+    Kegagalan pencarian harus jadi ok=False, kalau tidak agent membaca
+    "tidak ada informasi" sebagai temuan bahwa domainnya bersih.
+
+    Ditiru di lapisan `perform_osint_search_detail` karena di situlah keputusan
+    "berhasil / kosong / gagal" diambil. Meniru di lapisan yang lebih dalam
+    (mengganti `requests.get`) akan ikut mematikan penyedia `ddgs` yang
+    sungguhan — dan uji ini tidak boleh bergantung pada jaringan.
     """
     from scripts import ai_hermes, hermes_tools
 
-    old = ai_hermes.perform_osint_search
-    ai_hermes.perform_osint_search = lambda q: "Informasi publik tidak tersedia."
+    old = ai_hermes.perform_osint_search_detail
+
+    # Semua penyedia gagal -> ok=False, dan sebabnya ikut dilaporkan.
+    ai_hermes.perform_osint_search_detail = lambda q: {
+        "hasil": ai_hermes.OSINT_KOSONG, "penyedia": None,
+        "dicoba": [("ddgs", "ConnectionError"), ("scraping-html", "HTTP 202")],
+    }
     try:
         r = hermes_tools.tool_osint_search("apa saja")
         assert r["ok"] is False, f"kegagalan OSINT harus ok=False, dapat {r}"
         assert "gagal" in r["error"].lower()
+        assert "HTTP 202" in r["error"], f"sebab kegagalan harus ikut dilaporkan: {r}"
     finally:
-        ai_hermes.perform_osint_search = old
+        ai_hermes.perform_osint_search_detail = old
 
-    # Kebalikannya: hasil sungguhan tetap dianggap sukses.
-    ai_hermes.perform_osint_search = lambda q: "1. domain ini dilaporkan phishing"
+    # Penyedia JALAN tetapi hasilnya kosong -> ok=True, tetapi agent harus
+    # diberi tahu bahwa kosongnya hasil bukan bukti domainnya aman.
+    ai_hermes.perform_osint_search_detail = lambda q: {
+        "hasil": ai_hermes.OSINT_KOSONG, "penyedia": "ddgs", "dicoba": [],
+    }
+    try:
+        r = hermes_tools.tool_osint_search("apa saja")
+        assert r["ok"] is True, f"hasil kosong bukan kegagalan teknis: {r}"
+        assert "bukan bukti" in r["catatan"].lower(), r
+    finally:
+        ai_hermes.perform_osint_search_detail = old
+
+    # Hasil sungguhan tetap dianggap sukses.
+    ai_hermes.perform_osint_search_detail = lambda q: {
+        "hasil": "  1. domain ini dilaporkan phishing", "penyedia": "ddgs", "dicoba": [],
+    }
     try:
         r = hermes_tools.tool_osint_search("apa saja")
         assert r["ok"] is True and "phishing" in r["osint"]
+        assert r["penyedia"] == "ddgs"
     finally:
-        ai_hermes.perform_osint_search = old
+        ai_hermes.perform_osint_search_detail = old
 
     print("  [ok] kegagalan OSINT dilaporkan sebagai error, bukan temuan")
+
+
+def test_tool_mati_berhenti_dipanggil():
+    """
+    Tool yang gagal karena sebab non-argumen tidak boleh dipanggil terus.
+
+    Diuji dengan LLM tiruan yang meniru pola NYATA yang terbukti dijalankan
+    agent sungguhan: dalam satu langkah ia memanggil osint_search tiga kali
+    dengan tiga rumusan query berbeda. Cache biasa tidak menangkapnya — kunci
+    cache memuat argumen, jadi setiap rumusan baru lolos dan memanggil tool
+    yang sudah mati.
+
+    Tanpa perbaikan ini, satu penyelidikan membakar 6 panggilan LLM hanya untuk
+    tool yang jawabannya sudah pasti gagal.
+    """
+    from scripts import hermes_tools
+    # Tiga langkah, tiap langkah beberapa query berbeda.
+    rec = Recorder([
+        _Response(_Message(None, [
+            _ToolCall("c1", "osint_search", json.dumps({"query": "q1"})),
+            _ToolCall("c2", "osint_search", json.dumps({"query": "q2"})),
+            _ToolCall("c3", "osint_search", json.dumps({"query": "q3"})),
+        ])),
+        _Response(_Message(None, [
+            _ToolCall("c4", "osint_search", json.dumps({"query": "q4"})),
+            _ToolCall("c5", "osint_search", json.dumps({"query": "q5"})),
+        ])),
+        _Response(_Message(None, [
+            _ToolCall("c6", "osint_search", json.dumps({"query": "q6"})),
+        ])),
+        _final("STATUS: SUSPICIOUS | bukti tidak lengkap"),
+    ])
+
+    dieksekusi = []
+    old_llm, old_tool = ai_hermes._call_llm, hermes_tools.call_tool
+    ai_hermes._call_llm = rec
+    # Selalu gagal dengan sebab yang BUKAN salah argumen — ini yang memicu
+    # penghitungan. (Kegagalan bertanda `checked: False` tidak dihitung.)
+    hermes_tools.call_tool = lambda name, args: (
+        dieksekusi.append(args.get("query")),
+        {"ok": False, "error": "Pencarian OSINT gagal — tidak tersedia"},
+    )[1]
+
+    try:
+        result = ai_hermes.run_hermes_agent({"urls": ["http://x"]}, max_steps=6)
+    finally:
+        ai_hermes._call_llm = old_llm
+        hermes_tools.call_tool = old_tool
+
+    # Dua kali dicoba (batas toleransi), sisanya ditolak tanpa dieksekusi.
+    assert len(dieksekusi) == 2, f"tool dieksekusi {len(dieksekusi)}x, seharusnya 2x: {dieksekusi}"
+    ditolak = [t for t in result["trace"] if "DITOLAK" in str(t.get("summary", ""))]
+    assert len(ditolak) == 4, f"harusnya 4 ditolak, dapat {len(ditolak)}: {ditolak}"
+    print(f"  [ok] tool mati: dieksekusi {len(dieksekusi)}x, ditolak {len(ditolak)}x")
+
+
+def test_safe_browsing_tidak_dimatikan():
+    """
+    Tool yang gagal karena TIDAK SEMPAT MEMERIKSA tidak boleh dianggap mati
+    total — ia bisa berhasil untuk URL lain, dan yang lebih penting: agent
+    harus tetap tahu bahwa URL ini tidak pernah diperiksa.
+    """
+    from scripts import hermes_tools
+    rec = Recorder([
+        _tool_round("c1", "safe_browsing", json.dumps({"url": "http://a.test"})),
+        _tool_round("c2", "safe_browsing", json.dumps({"url": "http://b.test"})),
+        _tool_round("c3", "safe_browsing", json.dumps({"url": "http://c.test"})),
+        _final("STATUS: SUSPICIOUS | tidak dapat diverifikasi"),
+    ])
+    dieksekusi = []
+    old_llm, old_tool = ai_hermes._call_llm, hermes_tools.call_tool
+    ai_hermes._call_llm = rec
+    hermes_tools.call_tool = lambda name, args: (
+        dieksekusi.append(args.get("url")),
+        {"ok": False, "checked": False, "error": "Safe Browsing TIDAK memeriksa URL ini"},
+    )[1]
+    try:
+        result = ai_hermes.run_hermes_agent({"urls": ["http://a.test"]}, max_steps=6)
+    finally:
+        ai_hermes._call_llm = old_llm
+        hermes_tools.call_tool = old_tool
+
+    # Ketiganya harus tetap dicoba — tiap URL layak mendapat pemeriksaannya.
+    assert len(dieksekusi) == 3, f"harusnya 3 URL tetap diperiksa, dapat {len(dieksekusi)}"
+    print("  [ok] safe_browsing checked=False tetap dieksekusi untuk tiap URL")
+
+
+def test_osint_202_bukan_hasil_kosong():
+    """
+    DuckDuckGo membalas HTTP 202 + badan kosong saat mendeteksi scraper.
+    `raise_for_status()` TIDAK melempar untuk 202, jadi tanpa penanganan khusus
+    kegagalan ini menyamar sebagai "tidak ada hasil" — persis kesalahan yang
+    membuat agent menyimpulkan domain bersih dari pencarian yang gagal.
+    """
+    from unittest.mock import patch
+    from scripts import ai_hermes
+    import requests
+
+    class R:
+        status_code = 202
+        text = "<html><body>challenge</body></html>"
+
+        def raise_for_status(self):
+            pass  # 202 bukan error bagi requests
+
+    with patch.object(requests, "get", lambda *a, **k: R()):
+        try:
+            ai_hermes._osint_via_scraping("uji")
+            raise AssertionError("202 seharusnya dianggap gagal, bukan sukses")
+        except RuntimeError as e:
+            assert "202" in str(e), e
+    print("  [ok] OSINT HTTP 202 terdeteksi sebagai kegagalan, bukan hasil kosong")
+
+
+def test_normalisasi_domain():
+    """URL utuh harus dinormalkan sebelum masuk ke whois/DNS."""
+    from scripts.hermes_tools import _normalisasi_domain
+    kasus = {
+        "https://bca-login.xyz/konfirmasi?x=1": "bca-login.xyz",
+        "http://user:pw@evil.top:8080/a/b": "evil.top",
+        "contoh.com": "contoh.com",
+        "HTTPS://Contoh.COM/Path": "contoh.com",
+        "contoh.com.": "contoh.com",
+    }
+    for masuk, harap in kasus.items():
+        dapat = _normalisasi_domain(masuk)
+        assert dapat == harap, f"{masuk!r} -> {dapat!r}, harusnya {harap!r}"
+    print(f"  [ok] {len(kasus)} bentuk URL/domain dinormalkan dengan benar")
+
+
+def test_whois_dan_dns_tool():
+    """
+    Tool intelijen domain harus mengembalikan dict dan tidak pernah melempar,
+    termasuk untuk masukan yang tidak masuk akal.
+    """
+    from scripts.hermes_tools import call_tool
+
+    for buruk in ["", "bukan domain", "http://", "..." ]:
+        for tool, arg in (("whois_lookup", "domain"), ("dns_lookup", "domain")):
+            r = call_tool(tool, {arg: buruk})
+            assert isinstance(r, dict) and r.get("ok") is False, f"{tool}({buruk!r}) -> {r}"
+
+    # Domain yang jelas ada: DNS harus berhasil tanpa jaringan pihak ketiga.
+    r = call_tool("dns_lookup", {"domain": "google.com"})
+    assert r["ok"] is True and r.get("punya_mx") is True, r
+    print("  [ok] whois/dns menolak masukan buruk, berhasil untuk domain nyata")
 
 
 def test_all():
@@ -378,6 +549,11 @@ def test_all():
     test_tanpa_api_key()
     test_allowed_tools()
     test_osint_gagal_dilaporkan_jujur()
+    test_tool_mati_berhenti_dipanggil()
+    test_safe_browsing_tidak_dimatikan()
+    test_osint_202_bukan_hasil_kosong()
+    test_normalisasi_domain()
+    test_whois_dan_dns_tool()
     print("=" * 60)
     print("SEMUA UJI LULUS")
     print("=" * 60)

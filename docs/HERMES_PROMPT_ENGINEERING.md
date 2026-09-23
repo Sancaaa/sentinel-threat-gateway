@@ -216,12 +216,49 @@ supaya loop tidak putus karena satu tool gagal.
 | `vt_hash_lookup(sha256)` | `vt_client.check_file_hash_vt` | reputasi file berdasarkan hash |
 | `url_heuristics(url)` | `dom_phishing_detector.analyze_url_heuristics` | analisis DOM & indikator URL |
 | `safe_browsing(url)` | `safebrowsing_client.check_url_safebrowsing` | reputasi URL di Google |
-| `osint_search(query)` | `ai_hermes.perform_osint_search` | konteks publik (DuckDuckGo) |
+| `osint_search(query)` | `ai_hermes.perform_osint_search` | konteks publik (rantai penyedia) |
 | `fetch_page_text(url)` | **baru** | ambil teks halaman untuk dibaca LLM |
+| `whois_lookup(domain)` | **baru** | umur & kepemilikan domain |
+| `dns_lookup(domain)` | **baru** | keberadaan domain, MX, NS |
 
 `fetch_page_text` adalah yang paling menentukan. Scanner hanya bisa menjawab
 "ada form password atau tidak"; dengan tool ini LLM bisa **membaca sendiri** isi
 halaman dan menilai konteksnya — misalnya form login bank di domain acak.
+
+### Rantai penyedia OSINT
+
+`osint_search` mencoba penyedia berurutan dan memakai yang pertama berhasil:
+
+1. **`ddgs`** — API internal DuckDuckGo. Ini penyedia utama, bukan cadangan.
+2. **scraping HTML** (`html.duckduckgo.com`) — cadangan terakhir.
+
+Scraping HTML **tidak bisa diandalkan**: DuckDuckGo membalas **HTTP 202** dengan
+badan kosong saat mendeteksi scraper (terbukti dari IP datacenter server lomba).
+`raise_for_status()` tidak melempar untuk 202, jadi kegagalannya menyamar sebagai
+"tidak ada hasil" — dan agent akan menyimpulkan domain bersih dari pencarian yang
+gagal. `_osint_via_scraping` sekarang mendeteksi 202 secara eksplisit.
+
+`tool_osint_search` membedakan tiga hasil, dan pembedaan ini wajib dipertahankan:
+
+| Keadaan | Hasil | Artinya bagi agent |
+|---|---|---|
+| Semua penyedia gagal | `ok=False` + sebab tiap penyedia | Belum terjawab — jangan turunkan kecurigaan |
+| Penyedia jalan, hasil kosong | `ok=True` + catatan | Terjawab, hasilnya kosong — bukan bukti aman |
+| Ada hasil | `ok=True` + `penyedia` | Terjawab |
+
+### whois & dns — bukti yang tidak bisa dicabut
+
+Kedua tool ini tidak bergantung pada mesin pencari, jadi tetap bekerja saat OSINT
+diblokir. Ini disengaja: penilaian domain tidak boleh bergantung pada satu
+penyedia pihak ketiga.
+
+- **Umur domain adalah bukti terkuat** untuk phishing yang belum terdaftar.
+  Domain penipuan hampir selalu berumur hari; institusi asli bertahun-tahun.
+  `domain_baru: true` (< 30 hari) adalah sinyal kuat.
+- WHOIS kosong **tidak** berarti domain tidak terdaftar — registry `.xyz`/`.top`
+  sering menolak menjawab. Hasilnya `ok=False` dengan pesan yang menyuruh memakai
+  `dns_lookup`, supaya agent tidak menyimpulkan "domain tidak ada" dari registry
+  yang sekadar malas membalas.
 
 ## Kontrak loop
 

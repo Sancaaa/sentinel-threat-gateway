@@ -8,3 +8,14 @@ uvicorn
 openai
 python-dotenv
 pyTelegramBotAPI
+
+# Tool Agent Hermes (OSINT & intelijen domain)
+# `ddgs` memakai API internal DuckDuckGo. Scraping HTML biasa
+# (html.duckduckgo.com) membalas HTTP 202 + badan kosong saat mendeteksi
+# scraper — kegagalan yang menyamar sebagai "tidak ada hasil".
+ddgs>=9.0.0
+
+# Intelijen domain — tidak butuh API key, tetap jalan saat mesin pencari diblokir.
+# Umur domain adalah bukti phishing yang kuat dan mandiri.
+dnspython>=2.4.0
+python-whois>=0.9.0

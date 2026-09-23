@@ -36,7 +36,20 @@ def check_url_safebrowsing(url_to_check: str, api_key: Optional[str] = None) -> 
     }
 
     try:
-        response = requests.post(f"{GSB_URL}?key={api_key}", json=payload, timeout=5)
+        # Kunci dikirim lewat HEADER, bukan query string.
+        #
+        # Sebelumnya: f"{GSB_URL}?key={api_key}". `requests` menyertakan URL
+        # lengkap di dalam teks exception-nya, sehingga setiap kegagalan
+        # menghasilkan pesan berisi kunci API. Pesan itu dikembalikan sebagai
+        # {"error": str(e)}, lalu ikut dikirim ke LLM sebagai output tool dan
+        # tersimpan di agent_trace — artinya kunci Google bocor ke penyedia LLM
+        # pihak ketiga. Header tidak pernah muncul di teks exception.
+        response = requests.post(
+            GSB_URL,
+            json=payload,
+            headers={"X-Goog-Api-Key": api_key},
+            timeout=5,
+        )
         response.raise_for_status()
         data = response.json()
 
@@ -55,4 +68,17 @@ def check_url_safebrowsing(url_to_check: str, api_key: Optional[str] = None) -> 
                 "details": "Tidak ditemukan ancaman pada Google Safe Browsing."
             }
     except Exception as e:
-        return {"status": "ERROR", "error": str(e)}
+        # Pertahanan berlapis: meskipun kunci sudah tidak ada di URL, tetap
+        # bersihkan nilainya dari pesan error. Pesan ini mengalir ke
+        # agent_trace dan ke LLM, jadi satu kebocoran di sini langsung berarti
+        # kunci terkirim ke pihak ketiga.
+        pesan = str(e)
+        if api_key:
+            pesan = pesan.replace(api_key, "***")
+
+        # Sertakan status code kalau ada — inilah yang membedakan "kunci
+        # ditolak" dari "jaringan mati", dan sebelumnya informasi itu hilang.
+        status = getattr(getattr(e, "response", None), "status_code", None)
+        if status:
+            return {"status": "ERROR", "http_status": status, "error": pesan}
+        return {"status": "ERROR", "error": pesan}

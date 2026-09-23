@@ -23,14 +23,51 @@ def calculate_sha256(file_path_or_bytes) -> str:
                 sha256.update(chunk)
     return sha256.hexdigest()
 
+def _pesan_kegagalan(status_code: Optional[int], teks: str = "") -> str:
+    """
+    Terjemahkan status HTTP VirusTotal menjadi sebab yang bisa ditindaklanjuti.
+
+    Sebelumnya ketiga keadaan ini tidak bisa dibedakan di log: key salah, kuota
+    habis, dan VirusTotal sedang mati semuanya berakhir sebagai teks exception
+    mentah — atau, lebih buruk, sebagai crash yang membatalkan seluruh analisis.
+    """
+    sebab = {
+        401: "API key VirusTotal ditolak — periksa VIRUSTOTAL_API_KEY di .env",
+        403: "API key tidak punya izin untuk endpoint ini (kemungkinan paket gratis)",
+        404: "Endpoint tidak ditemukan",
+        429: "Kuota API VirusTotal habis — tunggu, atau pakai hash yang sudah dikenal",
+        500: "VirusTotal sedang bermasalah di sisi mereka",
+        502: "VirusTotal sedang bermasalah di sisi mereka",
+        503: "VirusTotal sedang bermasalah di sisi mereka",
+    }.get(status_code)
+    if sebab is None:
+        sebab = f"VirusTotal membalas HTTP {status_code}"
+    if teks:
+        sebab = f"{sebab} — {teks[:160]}"
+    return sebab
+
+
 def check_file_hash_vt(sha256: str, api_key: Optional[str] = None) -> Dict[str, Any]:
     """
-    Langkah 1: Cek Hash ke VirusTotal v3 (0 Byte Bandwidth, Instan)
-    Returns dictionary hasil analisis atau None jika hash 404 (file baru).
+    Langkah 1: Cek Hash ke VirusTotal v3 (0 Byte Bandwidth, Instan).
+
+    Tidak pernah melempar exception. Kegagalan dikembalikan sebagai
+    `{"status": "ERROR", ...}` dengan `found` tidak diset, supaya pemanggil
+    tidak salah membacanya sebagai "file belum diindeks" (yang akan memicu
+    upload — dan membakar kuota — padahal pemeriksaannya yang gagal).
+
+    Tiga keadaan dibedakan tegas:
+      - `found: True`  -> hash dikenal, ada hasil pemindaian
+      - `found: False` -> hash BELUM PERNAH diindeks (bukan kegagalan)
+      - `status: ERROR`/`SKIPPED` -> TIDAK DIPERIKSA; jangan simpulkan apa pun
     """
     api_key = api_key or os.getenv("VIRUSTOTAL_API_KEY", "")
     if not api_key:
-        raise ValueError("VIRUSTOTAL_API_KEY tidak ditemukan di environment variable.")
+        return {
+            "status": "SKIPPED",
+            "checked": False,
+            "error": "VIRUSTOTAL_API_KEY tidak diset — hash tidak diperiksa.",
+        }
 
     headers = {
         "x-apikey": api_key,
@@ -38,7 +75,16 @@ def check_file_hash_vt(sha256: str, api_key: Optional[str] = None) -> Dict[str, 
     }
 
     url = f"{VT_BASE_URL}/files/{sha256}"
-    response = requests.get(url, headers=headers, timeout=10)
+    try:
+        response = requests.get(url, headers=headers, timeout=10)
+    except Exception as e:
+        pesan = str(e)
+        # Pertahanan berlapis: kunci dikirim lewat header, jadi URL tidak
+        # memuatnya — tetapi kalau suatu saat berubah, jangan sampai bocor.
+        if api_key:
+            pesan = pesan.replace(api_key, "***")
+        return {"status": "ERROR", "checked": False,
+                "error": f"VirusTotal tidak bisa dihubungi — {pesan[:200]}"}
 
     if response.status_code == 200:
         res_data = response.json().get("data", {})
@@ -53,6 +99,7 @@ def check_file_hash_vt(sha256: str, api_key: Optional[str] = None) -> Dict[str, 
 
         return {
             "found": True,
+            "checked": True,
             "sha256": sha256,
             "positives": stats.get("malicious", 0),
             "suspicious": stats.get("suspicious", 0),
@@ -63,23 +110,55 @@ def check_file_hash_vt(sha256: str, api_key: Optional[str] = None) -> Dict[str, 
     elif response.status_code == 404:
         return {
             "found": False,
+            "checked": True,
             "sha256": sha256,
             "message": "File belum pernah diindeks oleh VirusTotal."
         }
-    else:
-        response.raise_for_status()
+
+    return {
+        "status": "ERROR",
+        "checked": False,
+        "http_status": response.status_code,
+        "error": _pesan_kegagalan(response.status_code),
+    }
 
 def upload_and_scan_file_vt(file_path: str, api_key: Optional[str] = None) -> Dict[str, Any]:
     """
-    Langkah 2 (Fallback): Upload fisik file biner ke VirusTotal jika Hash 404
+    Langkah 2 (Fallback): Upload fisik file biner ke VirusTotal jika Hash 404.
+
+    Sama seperti check_file_hash_vt: tidak melempar. Upload memakan kuota, jadi
+    kegagalannya justru paling penting untuk dilaporkan — bukan dibiarkan
+    membatalkan seluruh analisis.
     """
     api_key = api_key or os.getenv("VIRUSTOTAL_API_KEY", "")
+    if not api_key:
+        return {
+            "status": "SKIPPED",
+            "checked": False,
+            "error": "VIRUSTOTAL_API_KEY tidak diset — file tidak diunggah.",
+        }
+
     headers = {"x-apikey": api_key}
-    
-    with open(file_path, "rb") as f:
-        files = {"file": (os.path.basename(file_path), f)}
-        response = requests.post(f"{VT_BASE_URL}/files", headers=headers, files=files, timeout=30)
-    
-    response.raise_for_status()
-    analysis_data = response.json().get("data", {})
-    return analysis_data
+
+    try:
+        with open(file_path, "rb") as f:
+            files = {"file": (os.path.basename(file_path), f)}
+            response = requests.post(f"{VT_BASE_URL}/files", headers=headers,
+                                     files=files, timeout=30)
+    except Exception as e:
+        pesan = str(e)
+        if api_key:
+            pesan = pesan.replace(api_key, "***")
+        return {"status": "ERROR", "checked": False,
+                "error": f"Upload ke VirusTotal gagal — {pesan[:200]}"}
+
+    if response.status_code in (200, 201):
+        analysis_data = response.json().get("data", {})
+        return {"status": "SUCCESS", "checked": True, **analysis_data}
+
+    return {
+        "status": "ERROR",
+        "checked": False,
+        "http_status": response.status_code,
+        "error": _pesan_kegagalan(response.status_code),
+    }
