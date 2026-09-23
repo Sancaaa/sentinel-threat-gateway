@@ -14,7 +14,7 @@ from scripts.pdf_link_extractor import extract_links_from_pdf
 from scripts.vt_client import check_file_hash_vt, upload_and_scan_file_vt
 from scripts.dom_phishing_detector import analyze_url_heuristics
 from scripts.safebrowsing_client import check_url_safebrowsing
-from scripts.ai_hermes import generate_hermes_alert
+from scripts.ai_hermes import generate_hermes_alert, run_hermes_agent
 
 app = FastAPI(title="SENTINEL Core Pipeline")
 
@@ -130,10 +130,66 @@ def send_alert_to_user(sender_id: str, platform: str, message: str, msg_id: str 
         except Exception as e:
             print(f"Gagal mengirim alert ke WA Gateway: {e}")
 
+# Urutan keparahan. Dipakai untuk memutuskan apakah alert dikirim.
+SEVERITY_ORDER = ["SAFE", "SUSPICIOUS", "HIGH", "CRITICAL"]
+
+# Status yang layak dikirim ke user. "SAFE" sengaja TIDAK ada di sini:
+# keputusan user — lebih baik senyap daripada membanjiri client dengan pesan
+# "aman" sampai alert yang benar-benar berbahaya tenggelam.
+ALERTING_STATUSES = {"SUSPICIOUS", "HIGH", "CRITICAL"}
+
+
+def _worse(a: str, b: str) -> str:
+    """Kembalikan status yang lebih parah dari dua status."""
+    ia = SEVERITY_ORDER.index(a) if a in SEVERITY_ORDER else 0
+    ib = SEVERITY_ORDER.index(b) if b in SEVERITY_ORDER else 0
+    return a if ia >= ib else b
+
+
+def _weak_signals(heuristics: dict) -> list:
+    """
+    Sinyal lemah sebuah URL: tidak cukup untuk memvonis, tapi cukup untuk curiga.
+
+    Inilah yang membedakan zona abu-abu dari "aman": tidak ada scanner yang
+    bilang berbahaya, tapi ada beberapa hal yang tidak beres. Pipeline
+    deterministik tidak bisa memutuskan di sini — itulah alasan Hermes dipanggil.
+    """
+    signals = []
+
+    if not heuristics:
+        return signals
+
+    if heuristics.get("has_password_field"):
+        signals.append("halaman meminta password")
+
+    # `is_phishing_suspected` dari dom_phishing_detector (True kalau skor
+    # indikator melewati ambangnya). Ini sinyal paling berbobot yang ada.
+    if heuristics.get("is_phishing_suspected"):
+        signals.append("heuristik DOM mencurigai phishing")
+
+    for ind in heuristics.get("indicators", []) or []:
+        if not isinstance(ind, str):
+            continue
+        # Indikator kegagalan pengambilan halaman BUKAN sinyal phishing.
+        # Domain mati, situs yang memblokir scraper, dan IP lokal semuanya
+        # menghasilkan baris ini — kalau dihitung, setiap URL yang tidak bisa
+        # di-fetch akan memicu penyelidikan agent tanpa alasan.
+        if ind.startswith("Gagal mengambil DOM halaman"):
+            continue
+        if ind not in signals:
+            signals.append(ind)
+
+    # Verdict SUSPICIOUS adalah sinyal tersendiri, meski indicators kosong.
+    if heuristics.get("risk_verdict") == "SUSPICIOUS" and not signals:
+        signals.append("heuristik URL menandai mencurigakan")
+
+    return signals
+
+
 async def process_threat_pipeline(
-    sender_id: str, 
-    platform: str, 
-    file_path: str = None, 
+    sender_id: str,
+    platform: str,
+    file_path: str = None,
     text_urls: list = None,
     original_sender: str = None,
     original_message: str = None,
@@ -152,9 +208,10 @@ async def process_threat_pipeline(
                 "message": original_message or "-"
             }
         }
-        
+
         extracted_urls = text_urls if text_urls else []
         is_malicious = False
+        weak_signal_urls = []   # kandidat zona abu-abu (Tingkat 3)
 
         if file_path and file_path.endswith('.pdf'):
             print("[Lapis 2] Mengekstrak PDF...")
@@ -167,21 +224,27 @@ async def process_threat_pipeline(
             for url in extracted_urls:
                 # Cek Heuristik
                 heuristics = analyze_url_heuristics(url)
-                
+
                 # Cek Google Safe Browsing (H1 Fix)
                 gsb_result = check_url_safebrowsing(url)
-                
+
                 url_data = {
                     "url": url,
                     "heuristics": heuristics,
                     "safe_browsing": gsb_result
                 }
-                
+
                 url_results.append(url_data)
-                
+
                 if heuristics.get("risk_verdict") == "PHISHING_RISK" or gsb_result.get("is_threat"):
                     is_malicious = True
-                    
+                else:
+                    # Tidak ada scanner yang memvonis. Apakah ada sinyal lemah?
+                    # Kalau ya, URL ini masuk zona abu-abu dan Hermes yang menilai.
+                    sig = _weak_signals(heuristics)
+                    if sig:
+                        weak_signal_urls.append({"url": url, "signals": sig, "heuristics": heuristics})
+
             scan_report["threat_findings"]["url_analysis"] = url_results
 
         if file_path and file_path.endswith(('.apk', '.exe', '.zip')):
@@ -192,16 +255,51 @@ async def process_threat_pipeline(
             with open(file_path, "rb") as f:
                 h.update(f.read())
             sha256 = h.hexdigest()
-            
+
             vt_result = check_file_hash_vt(sha256)
+            scan_report["threat_findings"]["sha256"] = sha256
+
+            # --- Tingkat 2: Hermes menilai kelayakan upload SEBELUM dipakai ---
+            # Upload ke VT mahal (kuota + waktu tunggu). Hash yang belum dikenal
+            # tidak otomatis berarti berbahaya, jadi kita minta Hermes menimbang
+            # dulu berdasarkan konteks yang sudah ada. Keputusannya dicatat
+            # supaya bisa diaudit, bukan sekadar "dilewati".
             if not vt_result.get("found"):
-                # File belum pernah di-scan, upload ke VT (H6 Fix)
-                print("    -> File baru, mengunggah ke VirusTotal...")
-                upload_result = upload_and_scan_file_vt(file_path)
-                scan_report["threat_findings"]["virustotal"] = upload_result
-                # Anggap mencurigakan jika baru pertama diupload (perlu dianalisa lebih lanjut)
-                if upload_result.get("status") == "SUCCESS":
-                    is_malicious = True
+                triage = run_hermes_agent(
+                    {
+                        "tugas": "triage_upload_virustotal",
+                        "filename": os.path.basename(file_path),
+                        "sha256": sha256,
+                        "ukuran_byte": os.path.getsize(file_path),
+                        "pesan_pengirim": original_message or "-",
+                        "url_mencurigakan_di_pesan": [u["url"] for u in url_results] if extracted_urls else [],
+                        "catatan": (
+                            "Hash ini belum ada di VirusTotal. Tentukan apakah file ini "
+                            "perlu diunggah ke VirusTotal untuk dipindai, atau cukup "
+                            "dilaporkan sebagai mencurigakan tanpa memakai kuota API."
+                        ),
+                    },
+                    allowed_tools=["osint_search"],
+                    max_steps=2,
+                )
+                scan_report["threat_findings"]["vt_triage"] = {
+                    "status": triage.get("status"),
+                    "reason": triage.get("reason"),
+                    "trace": triage.get("trace"),
+                }
+                print(f"    -> Triage Hermes: {triage.get('status')} ({triage.get('reason')})")
+
+                # Upload tetap dilakukan kalau Hermes ragu atau tidak menjawab —
+                # kuota lebih murah daripada melewatkan malware.
+                if triage.get("status") == "SAFE" and triage.get("ok"):
+                    print("    -> Upload dilewati (Hermes menilai tidak perlu).")
+                else:
+                    print("    -> File baru, mengunggah ke VirusTotal...")
+                    upload_result = upload_and_scan_file_vt(file_path)
+                    scan_report["threat_findings"]["virustotal"] = upload_result
+                    # Anggap mencurigakan jika baru pertama diupload (perlu dianalisa lebih lanjut)
+                    if upload_result.get("status") == "SUCCESS":
+                        is_malicious = True
             else:
                 scan_report["threat_findings"]["virustotal"] = vt_result
                 if vt_result.get("positives", 0) > 0:
@@ -210,8 +308,49 @@ async def process_threat_pipeline(
         if is_malicious:
             scan_report["risk_level"] = "CRITICAL"
 
-        print("[Lapis 5] Memanggil DeepSeek AI (Hermes)...")
-        ai_warning = generate_hermes_alert(scan_report)
+        # --- Tingkat 1 & 3: Hermes sebagai agent ---
+        # Agent menerima SELURUH hasil mentah semua lapis dan boleh memakai tool
+        # sendiri untuk memverifikasi. Ia tidak menggantikan keputusan
+        # deterministik di atas — ia hanya bisa MENAIKKAN status ke SUSPICIOUS,
+        # tidak pernah menurunkannya, dan tidak pernah memvonis "berbahaya".
+        print("[Lapis 5] Hermes agent menyelidiki...")
+        agent_result = run_hermes_agent(
+            {
+                "scan_id": scan_id,
+                "nama_file": scan_report["filename"],
+                "pesan_pengirim": original_message or "-",
+                "pengirim": original_sender or "Unknown",
+                "status_deterministik": scan_report["risk_level"],
+                "temuan": scan_report["threat_findings"],
+                "url_sinyal_lemah": weak_signal_urls,
+                "catatan": (
+                    "Status deterministik sudah ditetapkan oleh scanner. Tugas Anda "
+                    "memverifikasi dan menaikkan status ke SUSPICIOUS bila ada bukti "
+                    "tambahan. Jangan menurunkan status di bawah status deterministik."
+                ),
+            },
+            fallback_scan_json=scan_report,
+        )
+        scan_report["agent_trace"] = agent_result.get("trace", [])
+        scan_report["agent_status"] = agent_result.get("status")
+        scan_report["agent_fell_back"] = agent_result.get("fell_back", False)
+
+        ai_warning = agent_result["alert"]
+
+        # --- Gerbang pengiriman ---
+        # Kirim kalau CRITICAL/HIGH (deterministik atau dari agent), atau
+        # SUSPICIOUS (agent berhasil menaikkan di zona abu-abu). Senyap kalau SAFE.
+        agent_status = agent_result.get("status")
+        if agent_status:
+            scan_report["risk_level"] = _worse(scan_report["risk_level"], agent_status)
+
+        risk = scan_report["risk_level"]
+        if risk not in ALERTING_STATUSES:
+            print(f"[Pipeline] Status {risk} — senyap (tidak ada alert dikirim).")
+            print(f"[Pipeline] Trace agent: {len(scan_report['agent_trace'])} langkah")
+            return
+
+        print(f"[Pipeline] Status {risk} — mengirim alert ke {sender_id}")
 
         # [P3] Simpan peringatan pertama ke memori agar AI ingat konteks saat user membalas
         CHAT_MEMORY[sender_id] = [
@@ -222,6 +361,8 @@ async def process_threat_pipeline(
 
     except Exception as e:
         print(f"[Pipeline Error] {e}")
+        import traceback
+        traceback.print_exc()
 
 
 # ---------- API Endpoints ----------

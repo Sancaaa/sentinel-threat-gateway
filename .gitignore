@@ -73,7 +73,12 @@ Thumbs.db
 node_modules/
 temp_*
 auth_info_baileys/
+# Sesi per-nomor (`auth_info_baileys_<nomor>/`). Baris di atas hanya cocok
+# dengan nama persis itu, sehingga folder per-nomor LOLOS dan ikut ter-commit.
+# Isinya kredensial hidup (noiseKey, signedIdentityKey, signedPreKey,
+# advSecretKey) — siapa pun yang memilikinya bisa menyamar sebagai device
+# yang tertaut. Jangan pernah di-commit.
+auth_info_baileys_*/
 tele_active_users.json
+wa_active_users.json
 quarantine/
-
-# md

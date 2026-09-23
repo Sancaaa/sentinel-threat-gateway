@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import requests
 from bs4 import BeautifulSoup
@@ -206,49 +207,357 @@ def generate_hermes_alert(scan_result_json: dict = None, chat_history: list = No
 
     # --- Blok TRY-EXCEPT: Sistem Failover ---
     try:
-        # === PRIORITAS 1: API Panitia ===
-        if not PANITIA_API_KEY:
-            raise ValueError("[SKIP] PANITIA_API_KEY tidak ditemukan, langsung failover ke DeepSeek.")
-
-        print(f"      [Hermes] Menghubungi API Panitia ({PANITIA_MODEL})...")
-        client_panitia = OpenAI(
-            api_key=PANITIA_API_KEY,
-            base_url=PANITIA_BASE_URL,
-            timeout=15  # Timeout 15 detik agar tidak hang
-        )
-
-        response = client_panitia.chat.completions.create(
-            model=PANITIA_MODEL,
-            messages=messages,
-            max_tokens=500,
-            temperature=0.2
-        )
-        print(f"      [Hermes] ✅ Respons berhasil diterima dari API Panitia.")
+        response = _call_llm(messages, max_tokens=500)
         return response.choices[0].message.content.strip()
 
-    except Exception as e_panitia:
-        # === FAILOVER: API DeepSeek ===
-        print(f"      [FAILOVER] Server Panitia mati/sibuk, beralih ke DeepSeek! (Alasan: {e_panitia})")
+    except Exception as e:
+        return f"🚨 SENTINEL ALERT: Sistem AI mengalami gangguan total! {e}"
 
+
+def _call_llm(messages: list, max_tokens: int = 500, tools: list = None):
+    """
+    Panggil LLM dengan pola failover Panitia -> DeepSeek.
+
+    Diekstrak dari generate_hermes_alert() supaya loop agent bisa memakai aturan
+    failover yang sama persis. `tools` diteruskan apa adanya; kalau None, tool
+    tidak diaktifkan (dipakai jalur lama yang hanya butuh teks).
+
+    Melempar exception kalau KEDUA penyedia gagal — pemanggil yang memutuskan
+    apa yang harus dilakukan (jalur lama mengembalikan pesan error, loop agent
+    jatuh ke fallback).
+    """
+    errors = []
+
+    # === PRIORITAS 1: API Panitia ===
+    if PANITIA_API_KEY:
         try:
-            if not DEEPSEEK_API_KEY:
-                return f"🚨 SENTINEL ALERT: Kedua API tidak tersedia! Panitia: {e_panitia} | DeepSeek: API key tidak ditemukan."
-
-            print(f"      [Hermes] Menghubungi API DeepSeek ({DEEPSEEK_MODEL})...")
-            client_deepseek = OpenAI(
-                api_key=DEEPSEEK_API_KEY,
-                base_url=DEEPSEEK_BASE_URL,
-                timeout=30  # DeepSeek diberi waktu lebih lama sebagai cadangan
+            print(f"      [Hermes] Menghubungi API Panitia ({PANITIA_MODEL})...")
+            client_panitia = OpenAI(
+                api_key=PANITIA_API_KEY,
+                base_url=PANITIA_BASE_URL,
+                timeout=15,
             )
+            kwargs = {
+                "model": PANITIA_MODEL,
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "temperature": 0.2,
+            }
+            if tools:
+                kwargs["tools"] = tools
+                kwargs["tool_choice"] = "auto"
+            response = client_panitia.chat.completions.create(**kwargs)
+            print(f"      [Hermes] ✅ Respons berhasil diterima dari API Panitia.")
+            return response
+        except Exception as e_panitia:
+            errors.append(f"Panitia: {e_panitia}")
+            print(f"      [FAILOVER] Server Panitia mati/sibuk, beralih ke DeepSeek! (Alasan: {e_panitia})")
+    else:
+        print(f"      [FAILOVER] PANITIA_API_KEY tidak ditemukan, langsung failover ke DeepSeek.")
 
-            response = client_deepseek.chat.completions.create(
-                model=DEEPSEEK_MODEL,
-                messages=messages,
-                max_tokens=500,
-                temperature=0.2
-            )
-            print(f"      [Hermes] ✅ Respons berhasil diterima dari API DeepSeek (Failover).")
-            return response.choices[0].message.content.strip()
+    # === FAILOVER: API DeepSeek ===
+    if not DEEPSEEK_API_KEY:
+        raise RuntimeError(
+            " | ".join(errors + ["DeepSeek: API key tidak ditemukan"])
+        )
 
-        except Exception as e_deepseek:
-            return f"🚨 SENTINEL ALERT: Sistem AI mengalami gangguan total! Panitia: {e_panitia} | DeepSeek: {e_deepseek}"
+    try:
+        print(f"      [Hermes] Menghubungi API DeepSeek ({DEEPSEEK_MODEL})...")
+        client_deepseek = OpenAI(
+            api_key=DEEPSEEK_API_KEY,
+            base_url=DEEPSEEK_BASE_URL,
+            timeout=30,
+        )
+        kwargs = {
+            "model": DEEPSEEK_MODEL,
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": 0.2,
+        }
+        if tools:
+            kwargs["tools"] = tools
+            kwargs["tool_choice"] = "auto"
+        response = client_deepseek.chat.completions.create(**kwargs)
+        print(f"      [Hermes] ✅ Respons berhasil diterima dari API DeepSeek (Failover).")
+        return response
+    except Exception as e_deepseek:
+        errors.append(f"DeepSeek: {e_deepseek}")
+        raise RuntimeError(" | ".join(errors))
+
+
+# ===========================================================================
+# AGENT MODE — Hermes yang memakai tool dan menalar sendiri
+# ===========================================================================
+
+AGENT_SYSTEM_PROMPT = """Anda adalah "HERMES" — agen intelijen ancaman dari SENTINEL Threat Gateway.
+
+Berbeda dari mode laporan biasa, di sini Anda AKTIF MENYELIDIKI. Anda punya tool
+yang bisa Anda panggil sendiri untuk mengumpulkan bukti sebelum menyimpulkan.
+
+CARA KERJA:
+1. Periksa informasi awal yang diberikan.
+2. Panggil tool yang relevan untuk mengumpulkan bukti. JANGAN menebak — kalau
+   ada tool yang bisa memastikan, panggil tool itu.
+3. Kalau hasil satu tool memunculkan pertanyaan baru, panggil tool lain.
+   Contoh: safe_browsing bilang CLEAN -> coba fetch_page_text untuk melihat isi
+   halamannya sendiri.
+4. Setelah cukup bukti, BERHENTI memanggil tool dan tulis jawaban akhir.
+
+ATURAN KETAT:
+1. FAKTA HANYA DARI TOOL: Jangan mengarang temuan, nama malware, CVE, atau hasil
+   deteksi yang tidak dikembalikan tool. Kalau tool gagal, katakan gagal.
+2. ANDA TIDAK BOLEH MENYIMPULKAN SEBUAH LINK "PASTI BERBAHAYA" kecuali ada bukti
+   kuat (terdaftar di Safe Browsing, atau form kredensial di domain yang jelas
+   meniru merek). Tanpa bukti kuat, kategorikan sebagai mencurigakan.
+3. JAWABAN AKHIR WAJIB diakhiri dengan SATU baris penanda berisi keputusan Anda:
+   STATUS: SAFE  |  STATUS: SUSPICIOUS  |  STATUS: MALICIOUS
+   Sertakan alasan singkat setelah status pada baris yang sama.
+4. Jawaban akhir ditulis dalam Bahasa Indonesia, Bahasa yang jelas untuk orang
+   awam, dengan Markdown WhatsApp (*bold*, _italic_).
+"""
+
+# Batas langkah keras. Tanpa ini agent bisa memanggil tool tanpa henti dan
+# menghabiskan kuota API. 6 langkah cukup untuk pola penyelidikan yang wajar.
+MAX_AGENT_STEPS = 6
+
+
+def _summarize_tool_result(name: str, result: dict) -> str:
+    """Ringkasan satu baris hasil tool untuk log terminal (bukan untuk LLM)."""
+    if not result.get("ok"):
+        return f"GAGAL: {str(result.get('error'))[:70]}"
+
+    if name == "safe_browsing":
+        sb = result.get("safe_browsing", {})
+        if sb.get("is_threat"):
+            return f"ANCAMAN: {sb.get('threat_type')}"
+        return sb.get("threat_type") or sb.get("status") or "CLEAN"
+
+    if name == "url_heuristics":
+        h = result.get("heuristics", {})
+        return f"{h.get('risk_verdict')} | {len(h.get('indicators', []))} indikator"
+
+    if name == "vt_hash_lookup":
+        if not result.get("found"):
+            return "hash belum dikenal VirusTotal"
+        vt = result.get("virustotal", {})
+        return f"{vt.get('positives', '?')}/{vt.get('total_engines', '?')} deteksi"
+
+    if name == "fetch_page_text":
+        return (
+            f"{result.get('status_code')} | {len(result.get('text', ''))} char | "
+            f"judul={result.get('page_title', '')[:30]!r} | "
+            f"form={result.get('form_count')} pwd={result.get('has_password_field')}"
+        )
+
+    if name == "osint_search":
+        return f"{len(result.get('osint', ''))} char hasil"
+
+    return "ok"
+
+
+def _parse_agent_status(text: str) -> tuple:
+    """
+    Baca baris 'STATUS: X | alasan' dari jawaban akhir agent.
+
+    Mengembalikan (status, alasan). status salah satu dari SAFE/SUSPICIOUS/
+    MALICIOUS, atau None kalau agent tidak menuliskannya (LLM tidak selalu patuh
+    format — pemanggil harus tahan terhadap itu).
+    """
+    if not text:
+        return None, ""
+
+    for line in reversed(text.strip().splitlines()):
+        m = re.search(r"STATUS\s*:\s*(SAFE|SUSPICIOUS|MALICIOUS)\s*[|\-–]?\s*(.*)", line, re.I)
+        if m:
+            return m.group(1).upper(), m.group(2).strip()
+
+    return None, ""
+
+
+def run_hermes_agent(
+    initial_context: dict,
+    allowed_tools: list = None,
+    max_steps: int = MAX_AGENT_STEPS,
+    fallback_scan_json: dict = None,
+) -> dict:
+    """
+    Jalankan Hermes sebagai agent: LLM memilih tool, mengumpulkan bukti, menyimpulkan.
+
+    Args:
+        initial_context: info awal untuk LLM (JSON-serializable).
+        allowed_tools: nama tool yang boleh dipakai; None = semua.
+        max_steps: batas langkah keras.
+        fallback_scan_json: kalau agent gagal total, pakai generate_hermes_alert()
+            dengan data ini supaya user tetap dapat laporan.
+
+    Returns:
+        dict: {
+          "ok": bool,            # True kalau agent menyelesaikan penalaran
+          "alert": str,          # teks untuk dikirim ke user
+          "status": str|None,    # SAFE/SUSPICIOUS/MALICIOUS (None kalau tak terbaca)
+          "reason": str,
+          "trace": list,         # jejak langkah untuk log/demo
+          "steps_used": int,
+          "fell_back": bool,     # True kalau memakai generate_hermes_alert()
+        }
+    """
+    from scripts.hermes_tools import get_tool_schemas, call_tool
+
+    trace = []
+    if not PANITIA_API_KEY and not DEEPSEEK_API_KEY:
+        return {
+            "ok": False,
+            "alert": generate_hermes_alert(fallback_scan_json) if fallback_scan_json else
+                     "🚨 [Hermes] Tidak ada API key yang tersedia.",
+            "status": None,
+            "reason": "Tidak ada API key",
+            "trace": trace,
+            "steps_used": 0,
+            "fell_back": True,
+        }
+
+    schemas = get_tool_schemas(allowed_tools)
+    messages = [
+        {"role": "system", "content": AGENT_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                "Selidiki laporan keamanan berikut. Gunakan tool bila perlu, "
+                "lalu berikan kesimpulan Anda.\n\n"
+                + json.dumps(initial_context, indent=2, ensure_ascii=False)
+            ),
+        },
+    ]
+
+    # Cache hasil tool: LLM sering memanggil tool yang sama berulang kali dengan
+    # argumen identik. Tanpa ini, satu penyelidikan bisa membakar kuota API dan
+    # waktu hanya untuk pertanyaan yang sama.
+    cache = {}
+
+    try:
+        for step in range(1, max_steps + 1):
+            response = _call_llm(messages, max_tokens=900, tools=schemas)
+            choice = response.choices[0]
+            msg = choice.message
+
+            # Tidak ada tool call -> LLM sudah selesai menalar.
+            if not getattr(msg, "tool_calls", None):
+                text = (msg.content or "").strip()
+                status, reason = _parse_agent_status(text)
+                trace.append({"step": step, "action": "final", "status": status})
+                print(f"      [HERMES] step {step} -> SELESAI | STATUS: {status or '?'}")
+                return {
+                    "ok": True,
+                    "alert": text,
+                    "status": status,
+                    "reason": reason,
+                    "trace": trace,
+                    "steps_used": step,
+                    "fell_back": False,
+                }
+
+            # Catat pesan assistant (berisi tool_calls) ke riwayat.
+            messages.append({
+                "role": "assistant",
+                "content": msg.content or "",
+                "tool_calls": [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.function.name,
+                            "arguments": tc.function.arguments,
+                        },
+                    }
+                    for tc in msg.tool_calls
+                ],
+            })
+
+            for tc in msg.tool_calls:
+                name = tc.function.name
+                raw_args = tc.function.arguments or "{}"
+                cache_key = None
+
+                try:
+                    args = json.loads(raw_args)
+                except json.JSONDecodeError:
+                    # LLM kadang mengirim JSON rusak. Kembalikan sebagai error
+                    # supaya ia bisa mengoreksi sendiri, jangan crash.
+                    result = {"ok": False, "error": f"Argumen bukan JSON valid: {raw_args[:100]}"}
+                    args = {}
+                else:
+                    if not isinstance(args, dict):
+                        # JSON valid tapi bukan objek (mis. `"url"` atau `[1,2]`).
+                        # call_tool sudah menolaknya, tapi kita tidak boleh
+                        # memasukkannya ke cache dengan kunci yang salah bentuk.
+                        result = {"ok": False, "error": "Argumen tool harus berupa objek JSON."}
+                        args = {}
+                        cache_key = None
+                    else:
+                        # sort_keys membuat {"a":1,"b":2} dan {"b":2,"a":1} satu
+                        # kunci cache yang sama.
+                        cache_key = (name, json.dumps(args, sort_keys=True))
+
+                if cache_key is not None:
+                    if cache_key in cache:
+                        result = cache[cache_key]
+                        result = {**result, "_cached": True}
+                        print(f"      [HERMES] step {step} -> {name}(cache) => {_summarize_tool_result(name, result)}")
+                    else:
+                        print(f"      [HERMES] step {step} -> {name}({raw_args[:80]})")
+                        result = call_tool(name, args)
+                        cache[cache_key] = result
+                        print(f"      [HERMES]            => {_summarize_tool_result(name, result)}")
+
+                trace.append({
+                    "step": step,
+                    "action": name,
+                    "args": args,
+                    "summary": _summarize_tool_result(name, result),
+                })
+
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": json.dumps(result, ensure_ascii=False)[:6000],
+                })
+
+        # Habis langkah tanpa kesimpulan: paksa LLM menyimpulkan TANPA tool,
+        # supaya kita tidak membuang seluruh penyelidikan yang sudah dilakukan.
+        print(f"      [HERMES] Batas {max_steps} langkah tercapai — meminta kesimpulan akhir...")
+        messages.append({
+            "role": "user",
+            "content": (
+                "Batas langkah penyelidikan tercapai. Jangan panggil tool lagi. "
+                "Berdasarkan bukti yang sudah dikumpulkan, tulis kesimpulan akhir "
+                "Anda sekarang, diakhiri baris 'STATUS: ...'."
+            ),
+        })
+        response = _call_llm(messages, max_tokens=900)
+        text = (response.choices[0].message.content or "").strip()
+        status, reason = _parse_agent_status(text)
+        trace.append({"step": max_steps + 1, "action": "forced_final", "status": status})
+        print(f"      [HERMES] step {max_steps + 1} -> KESIMPULAN DIPAKSA | STATUS: {status or '?'}")
+        return {
+            "ok": True,
+            "alert": text,
+            "status": status,
+            "reason": reason,
+            "trace": trace,
+            "steps_used": max_steps + 1,
+            "fell_back": False,
+        }
+
+    except Exception as e:
+        print(f"      [HERMES] ❌ Agent gagal: {e}")
+        print(f"      [HERMES] Beralih ke jalur laporan lama (fallback).")
+        return {
+            "ok": False,
+            "alert": generate_hermes_alert(fallback_scan_json) if fallback_scan_json else
+                     f"🚨 SENTINEL ALERT: Agent Hermes gagal: {e}",
+            "status": None,
+            "reason": str(e),
+            "trace": trace,
+            "steps_used": len(trace),
+            "fell_back": True,
+        }

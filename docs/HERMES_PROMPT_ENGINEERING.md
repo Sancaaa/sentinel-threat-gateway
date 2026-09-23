@@ -6,7 +6,17 @@
 ---
 
 ## 🎯 Tujuan Hermes Agent
-Hermes bertindak sebagai **penerjemah intelijen ancaman teknis** (dari VirusTotal, Google Safe Browsing, DOM Phishing Heuristics, & Magic Bytes) menjadi **pesan peringatan darurat dalam Bahasa Indonesia yang sopan, tegas, mengedukasi, dan mudah dipahami oleh pengguna awam WhatsApp / Telegram**.
+
+> **Catatan revisi (2026-09-22).** Bagian 1–3 dokumen ini mendeskripsikan Hermes
+> **mode formatter** — satu panggilan LLM tanpa tool, yang mengubah JSON hasil
+> scan menjadi pesan peringatan. Itu **masih berlaku** dan **tidak diubah**:
+> `generate_hermes_alert()` tetap ada dan tetap menjadi fallback.
+>
+> Sejak revisi ini Hermes punya **mode kedua: agent** (`run_hermes_agent()`),
+> yang bisa memanggil tool sendiri sebelum menyimpulkan. Lihat
+> [§ Mode Agent](#-mode-agent--hermes-yang-menyelidiki) di bawah.
+
+**Mode formatter.** Hermes bertindak sebagai **penerjemah intelijen ancaman teknis** (dari VirusTotal, Google Safe Browsing, DOM Phishing Heuristics, & Magic Bytes) menjadi **pesan peringatan darurat dalam Bahasa Indonesia yang sopan, tegas, mengedukasi, dan mudah dipahami oleh pengguna awam WhatsApp / Telegram**.
 
 ---
 
@@ -175,3 +185,130 @@ def generate_hermes_alert(scan_result_json: dict) -> str:
     )
     return response.choices[0].message.content.strip()
 ```
+
+---
+
+# 🤖 Mode Agent — Hermes yang Menyelidiki
+
+**Berkas:** `scripts/ai_hermes.py` (`run_hermes_agent`), `scripts/hermes_tools.py`
+**Uji:** `python scripts/test_hermes_agent.py` (tanpa API, 10 uji)
+
+## Kenapa mode ini ada
+
+Mode formatter hanya bisa **merapikan** hasil scanner. Semua keputusan sudah
+diambil Python sebelum Hermes dipanggil — `is_malicious` dan `risk_level`
+dihitung di `main.py`. Akibatnya Hermes tidak pernah bisa mengatakan sesuatu
+yang tidak sudah "diketahui" pipeline.
+
+Mode agent membalik posisi itu: Hermes **mengumpulkan bukti sendiri** dengan
+memanggil tool, dan boleh sampai pada kesimpulan yang **tidak bisa** dihasilkan
+pipeline deterministik.
+
+## Tool yang tersedia
+
+Didefinisikan di `scripts/hermes_tools.py`. Semua membungkus fungsi yang sudah
+ada — tidak ada logika scanner yang ditulis ulang. Semua **tidak pernah
+melempar**; kegagalan dikembalikan sebagai `{"ok": False, "error": "..."}`
+supaya loop tidak putus karena satu tool gagal.
+
+| Tool | Membungkus | Kegunaan |
+|---|---|---|
+| `vt_hash_lookup(sha256)` | `vt_client.check_file_hash_vt` | reputasi file berdasarkan hash |
+| `url_heuristics(url)` | `dom_phishing_detector.analyze_url_heuristics` | analisis DOM & indikator URL |
+| `safe_browsing(url)` | `safebrowsing_client.check_url_safebrowsing` | reputasi URL di Google |
+| `osint_search(query)` | `ai_hermes.perform_osint_search` | konteks publik (DuckDuckGo) |
+| `fetch_page_text(url)` | **baru** | ambil teks halaman untuk dibaca LLM |
+
+`fetch_page_text` adalah yang paling menentukan. Scanner hanya bisa menjawab
+"ada form password atau tidak"; dengan tool ini LLM bisa **membaca sendiri** isi
+halaman dan menilai konteksnya — misalnya form login bank di domain acak.
+
+## Kontrak loop
+
+```
+messages = [system, user(konteks)]
+untuk setiap langkah (maks MAX_AGENT_STEPS = 6):
+    resp = LLM(messages, tools=TOOL_SCHEMAS)
+    kalau tidak ada tool_calls  -> SELESAI, isi resp = alert
+    untuk tiap tool_call:
+        hasil = call_tool(nama, argumen)     # dicatat ke trace
+        messages.append(hasil)
+kalau langkah habis -> minta kesimpulan TANPA tool (jangan buang penyelidikan)
+kalau LLM gagal     -> generate_hermes_alert()  (mode formatter)
+```
+
+Jaminan yang dipegang loop:
+
+- **Batas langkah keras.** `MAX_AGENT_STEPS` mencegah loop tak berujung dan
+  pemborosan kuota.
+- **Tool duplikat tidak dieksekusi ulang.** Hasil disimpan per
+  `(nama_tool, argumen ternormalisasi)`; panggilan identik kedua dilayani dari
+  cache dan ditandai `_cached`.
+- **Selalu ada jalan keluar.** Kegagalan LLM apa pun jatuh ke
+  `generate_hermes_alert()`, jadi user tetap menerima laporan.
+- **Failover dipertahankan.** Setiap panggilan LLM di dalam loop memakai aturan
+  Panitia → DeepSeek yang sama dengan mode formatter (`_call_llm`).
+
+## Batas kewenangan agent
+
+**Agent tidak boleh memvonis sebuah URL "berbahaya" kecuali ada bukti kuat**
+(terdaftar di Safe Browsing, atau form kredensial di domain yang jelas meniru
+merek). Tanpa bukti kuat, kategorinya **`SUSPICIOUS`**.
+
+Ini bukan sekadar kehati-hatian — di zona abu-abu memang **tidak ada** bukti
+kuat, jadi mengatakan "berbahaya" berarti mengarang. Alert yang dikirim memakai
+nada yang menyatakan temuan **belum terverifikasi**, bukan tuduhan.
+
+Agent juga tidak bisa **menurunkan** status di bawah hasil deterministik.
+Status akhir = yang lebih parah antara hasil scanner dan hasil agent
+(`main._worse`).
+
+## Baris STATUS
+
+Jawaban akhir agent wajib diakhiri satu baris penanda:
+
+```
+STATUS: SAFE | tidak ada indikator mencurigakan
+STATUS: SUSPICIOUS | domain baru, .xyz, meniru BCA, halaman tidak bisa diakses
+STATUS: MALICIOUS | terkonfirmasi di Google Safe Browsing
+```
+
+Dibaca oleh `_parse_agent_status()` menjadi `(status, alasan)`. Kalau LLM tidak
+menuliskannya, status `None` — pemanggil harus tahan terhadap itu (`main.py`
+memperlakukannya sebagai "tidak ada perubahan status").
+
+## Format trace di terminal
+
+Trace tidak dikirim ke user (keputusan: **cukup log**, tanpa endpoint). Trace
+juga disimpan di `scan_report["agent_trace"]` agar bisa diperiksa.
+
+```
+[Lapis 5] Hermes agent menyelidiki...
+      [HERMES] step 1 -> url_heuristics({"url": "http://bca-login.xyz/..."})
+      [HERMES]            => SUSPICIOUS | 2 indikator
+      [HERMES] step 1 -> fetch_page_text({"url": "http://bca-login.xyz/..."})
+      [HERMES]            => GAGAL: ConnectionError: HTTPConnectionPool...
+      [HERMES] step 2 -> SELESAI | STATUS: SUSPICIOUS
+[Pipeline] Status SUSPICIOUS — mengirim alert ke 6281236405859
+```
+
+## Gerbang pengiriman
+
+| Status | Dikirim? |
+|---|---|
+| `CRITICAL` / `HIGH` | ✅ ya |
+| `SUSPICIOUS` | ✅ ya (nada hati-hati, temuan belum terverifikasi) |
+| `SAFE` | ❌ **senyap** |
+
+`SAFE` sengaja senyap: membanjiri client dengan pesan "aman" akan menenggelamkan
+alert yang benar-benar berbahaya.
+
+## Triage upload VirusTotal
+
+Sebelum mengunggah file yang hash-nya belum dikenal, Hermes menimbang dulu
+apakah upload itu perlu (konteks: nama file, ukuran, pesan pengirim, URL
+mencurigakan di pesan yang sama). Keputusan dan alasannya dicatat di
+`scan_report["threat_findings"]["vt_triage"]` sehingga bisa diaudit.
+
+**Upload tetap dilakukan kalau Hermes ragu atau gagal menjawab.** Kuota API
+lebih murah daripada melewatkan malware.
