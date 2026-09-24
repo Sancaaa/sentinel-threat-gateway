@@ -38,6 +38,14 @@ loadActiveUsers();
 
 const sessions = {}; // Map sessionKey -> { sock, contactsMap, messageRetryCache }
 
+// Anti-loop: id pesan yang SUDAH dianalisis, dan batas ukurannya.
+//
+// Bot utama memantau semua chat yang masuk, dan teks alert-nya selalu memuat
+// URL yang dianalisis. Tanpa ingatan ini, alert yang bot kirim akan terbaca
+// sebagai pesan masuk dan memicu analisis baru tanpa henti.
+const pesanTeranalisis = new Set();
+const BATAS_INGATAN_PESAN = 2000;
+
 // Identitas browser/device yang dilaporkan ke WhatsApp.
 //
 // Dua konsumen memakai array ini dengan cara BERBEDA, dan itu sebabnya nilainya
@@ -1048,7 +1056,64 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
     // yang memantau SEMUA chat yang masuk ke nomornya, bukan cuma self-chat.
     // Nomor yang dilaporkan adalah nomor client tertaut (dari activeUsers),
     // supaya Sentinel Core bisa merutekan alert ke pemilik yang benar.
-    {
+    //
+    // ============ DUA GERBANG WAJIB — JANGAN DIHAPUS ============
+    //
+    // BUG yang diperbaiki di sini: blok ini dulu memindai pesan dari SIAPA PUN,
+    // termasuk pesan bot sendiri. Karena teks alert SENTINEL SELALU memuat URL
+    // yang sedang dianalisis, bot memicu dirinya sendiri tanpa henti:
+    //
+    //   link masuk -> alert keluar (memuat link itu)
+    //     -> alert itu pesan BOT sendiri -> dipindai lagi -> alert lagi -> ...
+    //
+    // Tiap putaran memanggil DeepSeek dan tool agent, jadi loop ini membakar
+    // kuota LLM tanpa henti. Dan chat biasa pun memicunya kalau mengandung link.
+    //
+    // Gerbang 1 (isFromMe + ADA URL): pesan bot sendiri yang MEMUAT TAUTAN tidak
+    // pernah dianalisis. Ini memutus loop di sumbernya.
+    //
+    // Kenapa syaratnya "ada URL", bukan sekadar isFromMe: self-chat (user
+    // mengobrol ke nomornya sendiri) JUGA berstatus isFromMe, dan itu justru
+    // jalur konsultasi yang harus dilayani — lihat cabang teks di bawah. Yang
+    // berbahaya hanyalah pesan bot yang memuat URL, karena teks alert SENTINEL
+    // selalu memuat URL yang dianalisis.
+    //
+    // Pesan bot TANPA url tidak mungkin memicu loop: ia langsung jatuh ke
+    // cabang teks, dan cabang itu hanya mengirim ke /webhook/chat (AI
+    // menjawab), bukan membuat alert baru.
+    const adaUrl = extractUrls(text).length > 0;
+    const adaDokumen = Boolean(
+      msg.message.documentMessage || msg.message.documentWithCaptionMessage,
+    );
+    const pesanDariBot = isFromMe === true && (adaUrl || adaDokumen);
+
+    // Gerbang 2 (dedup msg_id): satu pesan hanya dianalisis SEKALI. Ini sabuk
+    // pengaman kedua kalau Gerbang 1 jebol — misalnya Baileys memancarkan
+    // ulang event yang sama saat reconnect. Tanpa ini, satu pesan bisa diproses
+    // berkali-kali dan tiap kali mengirim alert baru.
+    const idPesan = msg.key?.id || null;
+    const sudahDianalisis = idPesan ? pesanTeranalisis.has(idPesan) : false;
+
+    if (pesanDariBot) {
+      // Sengaja tidak dicatat sebagai log biasa — kalau tidak, setiap alert
+      // yang terkirim akan menghasilkan satu baris log tambahan di sini.
+      void 0;
+    } else if (sudahDianalisis) {
+      console.log(
+        `[Gateway] ⏭️  Pesan ${idPesan} sudah pernah dianalisis — dilewati (anti-loop).`,
+      );
+    } else {
+      // Tandai SEBELUM memproses, bukan sesudah. Kalau ditandai sesudah, dua
+      // event untuk id yang sama yang datang beruntun bisa lolos keduanya.
+      if (idPesan) {
+        pesanTeranalisis.add(idPesan);
+        // Batasi ukuran supaya tidak tumbuh tanpa batas selama bot hidup.
+        if (pesanTeranalisis.size > BATAS_INGATAN_PESAN) {
+          const palingLama = pesanTeranalisis.values().next().value;
+          pesanTeranalisis.delete(palingLama);
+        }
+      }
+
       let urls = extractUrls(text);
       let file_path = null;
 
@@ -1150,25 +1215,49 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
           );
         }
       } else if (text.trim()) {
-        // [P3] Obrolan Interaktif — HANYA untuk pesan yang bot kirim sendiri
-        // (Self-Chat), supaya percakapan pribadi client tidak ikut dikirim ke AI.
+        // [P3] KONSULTASI — user mengobrol balik, mis. "saya kepencet linknya".
+        //
+        // Dua jalur masuk yang dilayani (keputusan user):
+        //   1. Dari HP user ke nomor bot            -> !isFromMe
+        //   2. Self-chat (chat ke diri sendiri)      -> isFromMe di selfJid
+        //
+        // Jalur 1 sengaja ditambahkan: sebelumnya HANYA self-chat yang
+        // dilayani, sehingga user yang balas ke alert tidak pernah dibalas.
+        // Padahal balasan itulah momen paling berguna — user baru saja kena
+        // dan sedang bertanya apa yang harus dilakukan.
+        //
+        // ⚠️  ANTI-LOOP TETAP BERLAKU. Balasan bot sendiri TIDAK PERNAH masuk
+        // ke sini kalau ia memuat URL — blok THREAT DETECTION di atas sudah
+        // menangkapnya lebih dulu (`urls.length > 0`), jadi cabang ini hanya
+        // menerima teks tanpa tautan. Bot tidak akan membalas balasannya
+        // sendiri.
         const selfJid = jidNormalizedUser(sock.user.id);
-        // Jangan pakai `selfJid` sebagai cadangan sender_id: itu JID bot
-        // sendiri (mis. 6287764286090@s.whatsapp.net), bukan nomor client yang
-        // menautkan. Core memakai sender_id sebagai tujuan balasan, jadi
-        // cadangan itu akan mengirim balasan ke bot sendiri dan tidak pernah
-        // sampai ke user.
-        const chatTarget = activeUsers[0] || null;
-        if (isFromMe && sender_id === selfJid && !chatTarget) {
+        const isSelfChat = isFromMe && sender_id === selfJid;
+
+        // sender_id yang dikirim ke Core adalah TUJUAN BALASAN (Core memakainya
+        // di send_alert_to_user), jadi harus nomor client — bukan JID bot
+        // sendiri. Kalau tidak ada client tertaut, tidak ada yang bisa dibalas.
+        let chatTarget = null;
+        if (activeUsers.length === 1) {
+          chatTarget = activeUsers[0];
+        } else if (activeUsers.length > 1) {
+          chatTarget =
+            activeUsers.find((u) => u && sender_id.includes(u)) ||
+            (isSelfChat ? null : activeUsers[0]) ||
+            null;
+        }
+
+        if (!chatTarget) {
           console.warn(
-            `[${sessionKey}] ⚠️  Self-chat terdeteksi tapi tidak ada client ` +
-              `tertaut — chat interaktif dilewati (balasannya tidak akan ` +
-              `sampai ke user).`,
+            `[${sessionKey}] ⚠️  Pesan teks terdeteksi tapi tidak ada client ` +
+              `tertaut — konsultasi dilewati (balasannya tidak akan sampai ` +
+              `ke siapa pun).`,
           );
-        } else if (isFromMe && sender_id === selfJid) {
+        } else {
           try {
             console.log(
-              `[${sessionKey}] Teks biasa terdeteksi di Self-Chat, mengirim ke AI Interaktif...`,
+              `[${sessionKey}] 💬 Konsultasi dari ${isSelfChat ? "Self-Chat" : sender_id} ` +
+                `-> dibalas ke ${chatTarget}...`,
             );
             await axios.post(
               "http://127.0.0.1:8000/webhook/chat",
@@ -1189,6 +1278,7 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
         }
       }
     }
+    // } <- penutup Gerbang 1/2 di atas sudah menutup blok THREAT DETECTION
   });
 }
 

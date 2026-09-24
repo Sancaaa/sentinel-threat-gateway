@@ -409,6 +409,150 @@ Kalau 4 muncul tapi 5 tidak, masalahnya di `/api/send-message` — cek
 
 ---
 
+## 8a. Konsultasi: user mengobrol balik ke bot
+
+Selain mengirim alert, bot juga **melayani percakapan**. Ini yang membuatnya
+berguna setelah kejadian: user baru saja mengeklik link berbahaya dan bertanya
+apa yang harus dilakukan.
+
+```
+User  : "saya kepencet linknya, gimana?"
+HERMES: "Kalau belum sempat isi data apa pun, risikonya masih kecil.
+         Yang perlu dilakukan sekarang: 1) jangan masukkan OTP ...
+         Sudah sempat mengisi sesuatu?"
+```
+
+### Dua jalur masuk
+
+| Jalur | Syarat |
+|---|---|
+| Dari HP user ke nomor bot | pesan masuk biasa (bukan dari bot) |
+| Self-chat | chat ke nomor bot dari nomor bot itu sendiri |
+
+Jalur pertama yang paling penting: user membalas alert **dari HP-nya**, bukan
+dari self-chat.
+
+### Prompt-nya dipisah dari prompt alert
+
+Ini bukan detail kosmetik. Prompt pelaporan memaksa format baku
+("STRUKTUR PESAN WAJIB MENGIKUTI FORMAT INI" + header badge + 4 paragraf).
+Kalau prompt itu dipakai untuk mengobrol, Hermes tetap memaksa keluar format
+laporan padahal user cuma bertanya — jawabannya jadi kaku dan tidak menolong.
+
+Jadi ada dua prompt, dan keduanya **tidak boleh tertukar**:
+
+| Prompt | Dipakai untuk | Sifat |
+|---|---|---|
+| `SYSTEM_PROMPT` | merangkai alert | format 5-paragraf, kontrak lomba |
+| `CHAT_SYSTEM_PROMPT` | mengobrol balik | bahasa awam, boleh bertanya balik, singkat |
+
+Aturan yang **sama** di keduanya: tidak boleh mengarang temuan. Hermes tidak
+boleh menyebut hasil deteksi untuk link yang tidak pernah dipindai.
+
+### Hubungannya dengan anti-loop (§8b)
+
+Balasan konsultasi bot **tidak memuat URL**, jadi ia tidak bisa memicu loop
+alert. Yang dijaga gerbang anti-loop adalah pesan bot yang **memuat tautan** —
+dan itu hanya terjadi pada alert, bukan pada balasan percakapan.
+
+Kalau Anda melihat bot membalas pesannya sendiri berulang, itu masalah lain —
+lihat §8b.
+
+### Guardrail: bot TIDAK boleh dipakai ngoding
+
+Bot ini asisten **keamanan link/file**, bukan asisten pemrograman umum. Tanpa
+penjagaan, pengguna bisa memakainya untuk minta kode — dan itu merusak maksud
+proyeknya.
+
+Penjagaannya ada di `scripts/chat_guard.py`, dan ditegakkan **di kode**, bukan
+hanya di prompt. Prompt hanya lapis terakhir: LLM bisa dibujuk dengan desakan
+("ayo dong cuma satu fungsi"), kode tidak bisa.
+
+| Lapis | Isi | Biaya |
+|---|---|---|
+| 0 | Rate limit — 5 pesan/menit, 30/jam per pengguna | 0 panggilan LLM |
+| 1 | Filter permintaan menulis kode | 0 panggilan LLM |
+| 2 | `CHAT_SYSTEM_PROMPT` aturan 7 | lapis terakhir |
+
+Urutannya sengaja: makin murah, makin awal. Pesan yang ditolak Lapis 0–1 tidak
+pernah sampai ke DeepSeek, jadi penolakan menghemat kuota — bukan membuangnya.
+
+**Yang ditolak:** `buatkan fungsi python …`, `bikin script …`, `tulis query sql …`,
+dan yang menyamar sebagai keamanan seperti `buatkan port scanner`,
+`bikin exploit`, `tuliskan payload xss`.
+
+**Yang TIDAK ditolak** — ini sama pentingnya. Pengguna yang bertanya
+*"link ini ada sql injection ngga?"* atau *"ini script jahat ya?"* sedang
+bertanya soal **keamanan**, dan bot menolaknya justru saat pengguna paling
+butuh bantuan. Karena itu:
+
+- Permintaan menulis kode diperiksa **lebih dulu** daripada pengecualian
+  keamanan. Kalau urutannya dibalik, `buatkan port scanner` akan lolos karena
+  memuat kata bernuansa keamanan. **Ini pernah terjadi — ditemukan saat uji.**
+- Istilah teknis seperti `keylogger` atau `exploit` **sendirian** tidak
+  menolak; butuh kata kerja membuat. `apa itu phishing?` tetap dilayani.
+
+Jalankan ujinya kapan pun Anda mengubah daftar pola:
+
+```bash
+python scripts/test_chat_guard.py     # 47 uji, tanpa LLM & tanpa jaringan
+```
+
+Uji itu memeriksa **dua sisi sekaligus** — permintaan kode harus ditolak, dan
+pertanyaan keamanan harus lolos. Kalau hanya satu sisi yang diuji, guardrail
+bisa jadi terlalu longgar atau terlalu ketat tanpa ketahuan.
+
+Rate limit juga menyenyapkan diri: setelah menolak sekali, bot tidak membalas
+lagi selama 60 detik, supaya pengguna yang spam tidak dibanjiri penolakan.
+
+---
+
+## 8b. ⚠️ Bot menganalisis pesannya SENDIRI (loop alert tak berujung)
+
+Ini pernah terjadi nyata dan berbahaya: bot memindai ulang file/link yang sama
+terus-menerus, termasuk saat Anda hanya chat biasa.
+
+**Mekanismenya.** Teks alert SENTINEL selalu memuat URL yang sedang dianalisis.
+Kalau bot ikut memindai pesannya sendiri:
+
+```
+link masuk  ->  alert keluar (memuat link itu)
+            ->  alert itu pesan BOT sendiri
+            ->  dipindai lagi  ->  alert lagi  ->  ...
+```
+
+**Tiap putaran memanggil DeepSeek dan tool agent**, jadi selain membanjiri
+chat, ini membakar kuota LLM tanpa henti.
+
+**Dua gerbang yang memutusnya** (`wa_gateway/index.js`, blok THREAT DETECTION):
+
+| Gerbang | Aturan |
+|---|---|
+| `isFromMe` | Pesan yang bot kirim sendiri **tidak pernah** dianalisis |
+| dedup `msg.key.id` | Satu pesan hanya dianalisis **sekali**, walau event-nya datang berulang saat reconnect |
+
+Gerbang kedua disengaja: kalau hanya mengandalkan `isFromMe`, event yang
+terpancar ulang saat reconnect bisa lolos dan memicu analisis ganda.
+
+Kalau tautan ke Core diputus dan Anda **sengaja** ingin memproses ulang pesan
+yang sama, restart proses:
+
+```bash
+pm2 restart sentinel-wa-bot
+```
+
+Ingatan anti-loop disimpan di memori (maksimum 2000 id), jadi restart
+mengosongkannya.
+
+**Yang menandakan loop ini masih terjadi** — kalau muncul baris ini berulang
+untuk link yang sama tanpa Anda mengirim apa pun:
+
+```
+[gateway] Terdeteksi link/file dari: ... (laporan untuk 628...)
+```
+
+---
+
 ## 8c. Kenapa bot bisa terlihat "belum tertaut" padahal sesinya utuh
 
 Gejala yang pernah terjadi nyata: setelah deploy ulang, chat dari client
@@ -480,6 +624,8 @@ dengan pengirim. Perbaikannya `/startSentinel <nomor>` dari HP, bukan pairing QR
 | Boot mati: `No module named 'fastapi'` | venv tidak aktif | `source venv/bin/activate` |
 | `{"status":"ok"}` tapi tidak ada log | BackgroundTasks tidak jalan | Lihat §8 |
 | Core jalan, alert tidak sampai | API key beda antar `.env` | Bandingkan `SENTINEL_WEBHOOK_API_KEY` |
+| Alert yang sama terkirim berulang tanpa henti | Bot memindai pesannya sendiri | §8b — cek log `Terdeteksi link/file` berulang untuk link yang sama |
+| Balasan konsultasi tidak sampai ke user | `wa_active_users.json` kosong / tidak cocok | Log gateway: `Konsultasi ... dibalas ke <nomor>`. Kalau malah `tidak ada client tertaut`, jalankan `/startSentinel` — §8a |
 | Bot terlihat "belum tertaut" padahal `creds.json` ada | Pesan client diakses lewat LID, bukan nomor | Log gateway: `Pesan masuk dari LID: ...@lid`. Kalau muncul `TAPI tujuan alert tidak dapat ditentukan`, lihat §8c |
 | Gateway tidak bisa connect WA | Sesi hilang / dipakai proses lain | `instances: 1`, cek `auth_info_baileys/` |
 | Pairing kode 8 char ditolak | `companionPlatformId` bukan 1 | Log boot, lalu `TROUBLESHOOTING-pairing.md` |

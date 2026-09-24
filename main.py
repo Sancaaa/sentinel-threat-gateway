@@ -15,6 +15,7 @@ from scripts.vt_client import check_file_hash_vt, upload_and_scan_file_vt
 from scripts.dom_phishing_detector import analyze_url_heuristics
 from scripts.safebrowsing_client import check_url_safebrowsing
 from scripts.ai_hermes import generate_hermes_alert, run_hermes_agent
+from scripts import chat_guard
 
 # Penanda versi kode. Muncul di log startup DAN di baris [Lapis 5], supaya
 # "apakah kode baru sudah jalan di server?" bisa dijawab dari log saja —
@@ -549,6 +550,25 @@ async def process_chat_reply(payload: ChatPayload):
     """
     try:
         print(f"\n[Chat] Memproses balasan dari {payload.sender_id}: \"{payload.message[:50]}...\"")
+
+        # --- GUARDRAIL, SEBELUM LLM DIPANGGIL ---
+        #
+        # Ditaruh paling atas dengan sengaja: rate limit dan filter topik
+        # keduanya TIDAK memanggil LLM. Menolak di sini menghemat satu
+        # panggilan DeepSeek penuh untuk tiap pesan yang ditolak.
+        #
+        # Prompt di CHAT_SYSTEM_PROMPT adalah lapis TERAKHIR, bukan pertahanan
+        # utama — LLM bisa dibujuk dengan desakan, kode tidak.
+        izin = chat_guard.periksa(payload.sender_id, payload.message)
+        if not izin["boleh"]:
+            print(f"[Chat] ⛔ Ditahan guardrail — {izin['alasan']}")
+            # `balasan` None berarti jeda senyap: pengguna yang spam tidak
+            # perlu dibanjiri penolakan berulang.
+            if izin["balasan"]:
+                send_alert_to_user(
+                    payload.sender_id, payload.platform, izin["balasan"], payload.msg_id
+                )
+            return
 
         # Ambil histori percakapan sebelumnya (jika ada)
         history = CHAT_MEMORY.get(payload.sender_id, [])

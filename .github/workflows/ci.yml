@@ -53,6 +53,12 @@ jobs:
       - name: Uji micro-script
         run: python scripts/test_micro_scripts.py
 
+      # Guardrail konsultasi: memastikan bot tidak bisa dipakai sebagai asisten
+      # ngoding, TANPA membuat pertanyaan keamanan yang sah ikut tertolak.
+      # Tidak butuh API key maupun jaringan.
+      - name: Uji guardrail konsultasi
+        run: python scripts/test_chat_guard.py
+
   test-berapi:
     name: Uji yang butuh API key
     runs-on: ubuntu-latest
