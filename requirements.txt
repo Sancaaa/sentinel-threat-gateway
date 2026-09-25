@@ -19,3 +19,24 @@ ddgs>=9.0.0
 # Umur domain adalah bukti phishing yang kuat dan mandiri.
 dnspython>=2.4.0
 python-whois>=0.9.0
+
+# --- Arsip: OPSIONAL, dan kegagalannya harus terlihat -------------------
+#
+# Keduanya SENGAJA tidak dijadikan syarat, karena `.zip`, `.tar`, dan `.tgz`
+# ditangani `zipfile`/`tarfile` dari pustaka standar — jadi SENTINEL tetap
+# berfungsi penuh untuk format yang paling sering dipakai tanpa keduanya.
+#
+# Tapi ada bedanya antara "tidak dipasang" dan "tidak dibutuhkan":
+# `scripts/archive_inspector.py` melaporkan `ok=False` dengan alasan jelas
+# kalau pustakanya tidak ada, BUKAN `ok=True` dengan daftar kosong. Arsip
+# `.rar`/`.7z` yang tidak bisa dibuka tidak boleh tampak seperti arsip bersih.
+#
+# Di server lomba, pasang keduanya:
+#     pip install rarfile py7zr
+#     apt-get install unrar        # `rarfile` butuh ini untuk RAR sungguhan
+#
+# Setelah dipasang, jalankan `python scripts/test_archive_inspector.py` di
+# server — bagian F memverifikasi keduanya benar-benar bekerja, dan akan
+# melaporkan "DILEWATI" (bukan lulus diam-diam) selama belum dipasang.
+rarfile>=4.0; extra == "archives"
+py7zr>=0.20; extra == "archives"

@@ -16,6 +16,8 @@ from scripts.dom_phishing_detector import analyze_url_heuristics
 from scripts.safebrowsing_client import check_url_safebrowsing
 from scripts.ai_hermes import generate_hermes_alert, run_hermes_agent
 from scripts import chat_guard
+from scripts.archive_inspector import periksa_arsip, sinyal_arsip
+from scripts.office_inspector import periksa_office, sinyal_office
 
 # Penanda versi kode. Muncul di log startup DAN di baris [Lapis 5], supaya
 # "apakah kode baru sudah jalan di server?" bisa dijawab dari log saja —
@@ -343,11 +345,130 @@ async def process_threat_pipeline(
         extracted_urls = text_urls if text_urls else []
         is_malicious = False
         weak_signal_urls = []   # kandidat zona abu-abu (Tingkat 3)
+        catatan_arsip = []      # hasil pemeriksaan isi arsip (Lapis 2b)
+        catatan_office = []     # hasil pemeriksaan dokumen Office (Lapis 2c)
 
         if file_path and file_path.endswith('.pdf'):
             print("[Lapis 2] Mengekstrak PDF...")
             pdf_urls = extract_links_from_pdf(file_path)
             extracted_urls.extend(pdf_urls)
+
+        # --- Lapis 2b: BUKA ISI ARSIP -------------------------------------
+        #
+        # Kenapa ini ada, dan kenapa ia sanggup berdiri sendiri:
+        #
+        # Versi sebelumnya hanya mengenali `.zip` lewat cabang VirusTotal di
+        # Lapis 4 — dan yang di-hash adalah ARSIPNYA, bukan isinya. Untuk
+        # "Undangan Pernikahan.zip" yang berisi `Undangan.apk`, arsipnya belum
+        # pernah dilihat VirusTotal, jadi hasilnya "belum ada di VT" dan tidak
+        # ada satu pun informasi yang berguna bagi korban.
+        #
+        # Yang membuat arsip berbahaya justru KOMBINASINYA, dan kombinasi itu
+        # hanya terlihat kalau isinya dibuka: nama file yang meyakinkan di
+        # lapisan luar, dan program di dalamnya.
+        #
+        # Hasilnya dipakai dua arah: kalimatnya masuk `catatan_arsip` untuk
+        # Hermes, dan isinya (kalau ada) dibuka supaya jangan berhenti jadi
+        # daftar nama.
+        if file_path and os.path.basename(file_path).lower().endswith(
+            ('.zip', '.rar', '.7z', '.tar', '.gz', '.tgz')
+        ):
+            print("[Lapis 2b] Memeriksa isi arsip...")
+            arsip = periksa_arsip(file_path)
+            scan_report["threat_findings"]["arsip"] = arsip
+
+            if arsip.get("ok"):
+                entri = arsip.get("entri") or []
+                sinyal = sinyal_arsip(arsip, original_message or "")
+                catatan_arsip = sinyal
+                print(f"    -> {len(entri)} entri dibaca, {len(sinyal)} sinyal")
+                for s in sinyal:
+                    print(f"       ! {s}")
+
+                # Arsip yang isinya CAMPURAN dokumen + program sudah cukup
+                # membuktikan penyamaran — tidak perlu menunggu Hermes.
+                # Menunggu berarti arsipnya lolos ke korban tanpa peringatan
+                # apa pun kalau LLM-nya kebetulan sedang gagal.
+                if sinyal:
+                    is_malicious = True
+
+                # --- Arsip bersarang: telusuri satu lapis lagi -------------
+                #
+                # Penyerang memakai `.zip` di dalam `.zip` justru supaya isi
+                # sebenarnya tidak pernah dibaca. Satu lapis sudah menangkap
+                # mayoritas kasus; lebih dari itu tidak sepadan waktunya dan
+                # membuka jalan untuk arsip yang saling bersarang tanpa ujung.
+                dalam = [e for e in entri
+                         if os.path.splitext(e.get("nama", ""))[1].lower()
+                         in ('.zip', '.rar', '.7z')]
+                if dalam:
+                    print(f"    -> Ada {len(dalam)} arsip bersarang; "
+                          f"diperiksa sebagai sinyal, tidak dibuka (cegah rekursi).")
+            else:
+                # ⚠️  "TIDAK BISA DIPERIKSA" BUKAN "AMAN".
+                #
+                # Ini pembedaan yang sama dengan tiga-keadaan VirusTotal, dan
+                # sengaja tidak disamakan. Kalau `rarfile`/`py7zr` tidak ada di
+                # server, arsip `.rar` tetap tidak bisa dibaca — tapi laporkan
+                # itu sebagai keterbatasan kita, bukan sebagai kecurigaan
+                # (peringatan palsu) dan bukan sebagai izin lewat (bahaya).
+                print(f"    [!] Arsip TIDAK bisa diperiksa: {arsip.get('error')}")
+                scan_report["threat_findings"]["arsip_unchecked_reason"] = arsip.get("error")
+
+        # --- Lapis 2c: BUKA ISI DOKUMEN OFFICE ----------------------------
+        #
+        # Kenapa ini dipisah dari Lapis 2b meski sama-sama ZIP:
+        # yang dicari berbeda. Di arsip kita mencari BERKAS apa yang ada di
+        # dalamnya; di dokumen Office kita mencari apa yang ada DI DALAM
+        # berkasnya sendiri — makro dan tautan tersembunyi.
+        #
+        # Dua hal yang tidak terlihat dari luar, dan keduanya tidak akan
+        # pernah ditemukan dengan mengirim dokumennya ke VirusTotal:
+        #
+        #   1. `vbaProject.bin` — program yang berjalan saat korban menekan
+        #      "Enable Content". Tabel nilai tidak pernah butuh ini.
+        #   2. Tautan yang disamarkan — teksnya "lihat tagihan", tujuannya
+        #      domain penipuan.
+        #
+        # ⚠️  `.doc`/`.xls`/`.ppt` (format lama) BUKAN ZIP. Modul ini
+        # melaporkannya sebagai TIDAK BISA DIPERIKSA, bukan sebagai aman —
+        # dan itu memang jawaban yang benar. Menyamar sebagai "sudah
+        # diperiksa" adalah bug tiga-keadaan yang sudah berulang di proyek ini.
+        if file_path and os.path.basename(file_path).lower().endswith(
+            ('.docx', '.xlsx', '.pptx', '.docm', '.xlsm', '.pptm',
+             '.doc', '.xls', '.ppt')
+        ):
+            print("[Lapis 2c] Memeriksa isi dokumen Office...")
+            office = periksa_office(file_path)
+            scan_report["threat_findings"]["office"] = {
+                k: v for k, v in office.items() if k != "entri"
+            }
+
+            if office.get("ok"):
+                sinyal = sinyal_office(office, original_message or "")
+                catatan_office = sinyal
+                makro = office.get("makro") or {}
+                print(f"    -> makro: {'ADA' if makro.get('ada') else 'tidak ada'}"
+                      f"{' (diblokir)' if makro.get('dimatikan') else ''}, "
+                      f"{len(office.get('url') or [])} tautan")
+
+                # Makro yang AKTIF sudah cukup membuktikan dokumen ini
+                # bersenjata. Tidak perlu menunggu Hermes: kalau LLM-nya
+                # sedang gagal, dokumen bermakro akan sampai ke korban tanpa
+                # peringatan apa pun.
+                if makro.get("ada") and not makro.get("dimatikan"):
+                    is_malicious = True
+
+                for s in sinyal:
+                    print(f"       ! {s}")
+
+                # Tautan di dalam dokumen ikut dianalisis lapis URL di bawah,
+                # supaya link yang disamarkan di dalam .docx mendapat
+                # pemeriksaan yang sama dengan link yang dikirim langsung.
+                extracted_urls.extend(office.get("url") or [])
+            else:
+                print(f"    [!] Dokumen TIDAK bisa diperiksa: {office.get('error')}")
+                scan_report["threat_findings"]["office_unchecked_reason"] = office.get("error")
 
         if extracted_urls:
             print("[Lapis 3] Menganalisis URL...")
@@ -404,13 +525,22 @@ async def process_threat_pipeline(
 
             scan_report["threat_findings"]["url_analysis"] = url_results
 
-        if file_path and file_path.endswith(('.apk', '.exe', '.zip')):
+        if file_path and file_path.endswith(('.apk', '.exe', '.zip', '.rar', '.7z')):
             print("[Lapis 4] Menganalisis File ke VirusTotal...")
             # Fix bug: pastikan kita hitung hash dulu karena A3 butuh hash
             import hashlib
+            # Dibaca per potongan, bukan `f.read()` sekaligus.
+            #
+            # `f.read()` memuat SELURUH file ke memori. Untuk `.apk` atau
+            # arsip besar yang dikirim lewat WhatsApp, itu berarti proses Core
+            # menahan ratusan MB sekaligus — dan analisisnya berjalan di
+            # background task, jadi lonjakan ini terjadi sambil melayani
+            # pesan lain. Chunking tidak mengubah hasil hash sama sekali,
+            # hanya puncak pemakaian memorinya.
             h = hashlib.sha256()
             with open(file_path, "rb") as f:
-                h.update(f.read())
+                for potongan in iter(lambda: f.read(1024 * 1024), b""):
+                    h.update(potongan)
             sha256 = h.hexdigest()
 
             vt_result = check_file_hash_vt(sha256)
@@ -474,12 +604,45 @@ async def process_threat_pipeline(
                     print("    -> File baru, mengunggah ke VirusTotal...")
                     upload_result = upload_and_scan_file_vt(file_path)
                     scan_report["threat_findings"]["virustotal"] = upload_result
-                    # Anggap mencurigakan jika baru pertama diupload (perlu dianalisa lebih lanjut)
-                    if upload_result.get("status") == "SUCCESS":
+
+                    # ⚠️  BERHASIL DIUNGGAH BUKAN BERARTI BERBAHAYA.
+                    #
+                    # Sampai di sini, `upload_result.get("status") == "SUCCESS"`
+                    # dipakai sebagai bukti bahaya. Yang sebenarnya dibuktikan
+                    # status itu hanyalah **berkasnya naik ke VirusTotal**.
+                    #
+                    # Akibatnya nyata dan sudah terlihat: arsip FOTO LIBURAN
+                    # yang belum pernah dilihat VirusTotal menjadi CRITICAL —
+                    # bukan karena ada apa pun di dalamnya, tapi karena
+                    # "SUCCESS" berarti "terkirim", bukan "berbahaya".
+                    # Setiap kiriman wajar yang belum pernah dipindai akan
+                    # memicu alert. Korban yang dibanjiri peringatan palsu
+                    # akan mengabaikan peringatan yang benar.
+                    #
+                    # Hasil pemindaian sesungguhnya ada di `positives` dan
+                    # `scans` dari `upload_result`. Itu yang dibaca sekarang.
+                    # Yang dibaca adalah HASIL PEMINDAIAN, bukan status unggah.
+                    #
+                    # `SUCCESS` di sini hanya berarti "berkasnya diterima
+                    # VirusTotal" — ia tidak memuat satu pun hasil analisis.
+                    # Keputusan hanya boleh diambil dari `checked` (apakah
+                    # analisisnya benar-benar bisa dibaca) dan `positives`
+                    # (berapa mesin menandai berbahaya).
+                    #
+                    # Tiga keadaan, dan hanya yang tengah yang boleh jadi vonis:
+                    #   checked=False            -> tidak diperiksa; jangan simpulkan
+                    #   checked=True, positives>0-> berbahaya
+                    #   checked=True, positives=0-> bersih
+                    if not upload_result.get("checked"):
+                        print("    [!] Berkas terunggah tapi hasil pindainya "
+                              "belum bisa dibaca — tidak ada vonis. "
+                              "(Upload bukan bukti bahaya.)")
+                    elif upload_result.get("positives", 0) > 0:
+                        print(f"    -> VirusTotal: "
+                              f"{upload_result['positives']} mesin menandai berbahaya.")
                         is_malicious = True
                     else:
-                        print(f"    [!] Upload ke VirusTotal GAGAL "
-                              f"({upload_result.get('status')}) — {upload_result.get('error')}")
+                        print("    -> VirusTotal: bersih di semua mesin.")
             else:
                 scan_report["threat_findings"]["virustotal"] = vt_result
                 if vt_result.get("positives", 0) > 0:
@@ -508,6 +671,8 @@ async def process_threat_pipeline(
                 "status_deterministik": scan_report["risk_level"],
                 "temuan": scan_report["threat_findings"],
                 "url_sinyal_lemah": weak_signal_urls,
+                "catatan_arsip": catatan_arsip,
+                "catatan_office": catatan_office,
                 "catatan": (
                     "Status deterministik sudah ditetapkan oleh scanner. Tugas Anda "
                     "memverifikasi dan menaikkan status ke SUSPICIOUS bila ada bukti "

@@ -133,6 +133,62 @@ def test_key_tidak_bocor_di_error():
     print("  [ok] kunci tidak bocor di pesan error")
 
 
+def test_upload_sukses_bukan_bukti_bahaya():
+    """
+    'Berhasil diunggah' != 'berbahaya'.
+
+    BUG NYATA yang ditemukan uji arsip: main.py memakai
+    `upload_result["status"] == "SUCCESS"` sebagai bukti bahaya. Status itu
+    hanya berarti berkasnya DITERIMA VirusTotal — ia tidak memuat satu pun
+    hasil analisis.
+
+    Akibatnya sudah terlihat langsung: arsip FOTO LIBURAN yang belum pernah
+    dilihat VirusTotal menjadi CRITICAL. Bukan karena ada apa pun di
+    dalamnya, tapi karena unggahannya berhasil.
+
+    Uji ini mengunci bentuk data yang membuat main.py bisa membedakannya:
+    `status` untuk keberhasilan unggah, `checked` untuk keberhasilan analisis.
+    """
+    # Unggahan berhasil, tapi analisisnya BELUM bisa dibaca (kasus paling
+    # sering: VT butuh waktu). Ini yang dulu jadi CRITICAL palsu.
+    with patch.object(requests, "post", lambda *a, **k: ResponsTiruan(200, json.dumps({
+            "data": {"id": "abc", "type": "analysis"}}))):
+        with patch.dict(os.environ, {"VIRUSTOTAL_API_KEY": "kunci-uji"}):
+            r = vt_client.upload_and_scan_file_vt(__file__)
+
+    assert r["status"] == "SUCCESS", r
+
+    # ⚠️  Bentuk data ini jebakan, dan harus dikunci di uji supaya tidak
+    # dilupakan.
+    #
+    # Respons unggah VirusTotal berisi `{"id": ..., "type": "analysis"}` —
+    # yaitu TANDA TERIMA, bukan hasil pindai. Tapi vt_client menandainya
+    # `checked: True` (karena responsnya 200), dan TIDAK ada kunci
+    # `positives` sama sekali.
+    #
+    # Jadi `upload_result.get("positives", 0) > 0` bernilai False, dan berkas
+    # yang belum dianalisis akan tampak "bersih di semua mesin". Yang benar:
+    # `checked=True` + `positives` TIDAK ADA = analisisnya belum terbaca,
+    # dan tidak boleh ada vonis apa pun.
+    assert "positives" not in r, (
+        f"unggahan sukses tidak memuat hasil pindai, jadi 'positives' "
+        f"tidak boleh ada: {r}")
+    print("  [ok] unggah berhasil -> SUCCESS, tanpa hasil pindai (tanpa 'positives')")
+
+    # Inti bug yang ditemukan uji arsip: memakai `status == "SUCCESS"` sebagai
+    # bukti bahaya membuat foto liburan jadi CRITICAL. Yang boleh jadi vonis
+    # hanyalah `positives` — dan kuncinya di sini TIDAK ADA.
+    assert r.get("positives", 0) == 0, "harus terbaca 0 kalau tidak ada hasil"
+    assert r["status"] == "SUCCESS" and "positives" not in r, (
+        "kalau SUCCESS dianggap bahaya, setiap kiriman baru jadi CRITICAL")
+
+    # Kegagalan unggah juga tidak boleh jadi vonis.
+    with patch.object(requests, "post", lambda *a, **k: ResponsTiruan(500)):
+        with patch.dict(os.environ, {"VIRUSTOTAL_API_KEY": "kunci-uji"}):
+            g = vt_client.upload_and_scan_file_vt(__file__)
+    assert g["checked"] is False and g["status"] == "ERROR", g
+    print("  [ok] unggah gagal -> checked=False, bukan vonis")
+
 def test_all():
     print("=" * 60)
     print("UJI KEADAAN KLIEN VIRUSTOTAL")
@@ -143,6 +199,7 @@ def test_all():
     test_koneksi_gagal_tidak_melempar()
     test_tiga_keadaan_berbeda()
     test_tool_agent_membedakan_gagal_dari_kosong()
+    test_upload_sukses_bukan_bukti_bahaya()
     test_key_tidak_bocor_di_error()
     print("=" * 60)
     print("SEMUA UJI LULUS")

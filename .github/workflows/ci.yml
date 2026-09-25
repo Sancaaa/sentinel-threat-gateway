@@ -67,6 +67,20 @@ jobs:
       - name: Uji rantai redirect
         run: python scripts/test_redirect_chain.py
 
+      # Pemeriksa arsip dan dokumen Office. Keduanya MEMBUKA berkas yang
+      # dikirim penyerang, jadi ujinya bukan sekadar "apakah terdeteksi" —
+      # ada bagian khusus yang memastikan zip bomb, path traversal, dan
+      # arsip raksasa tidak bisa merusak pemeriksanya sendiri.
+      #
+      # Keduanya juga menguji sisi sebaliknya: arsip foto dan dokumen biasa
+      # TIDAK boleh ikut dicurigai. Peringatan palsu pada kiriman sehari-hari
+      # adalah cara tercepat membuat korban mengabaikan peringatan yang benar.
+      - name: Uji pemeriksa arsip
+        run: python scripts/test_archive_inspector.py
+
+      - name: Uji pemeriksa dokumen Office
+        run: python scripts/test_office_inspector.py
+
   test-berapi:
     name: Uji yang butuh API key
     runs-on: ubuntu-latest
