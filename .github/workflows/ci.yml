@@ -59,6 +59,14 @@ jobs:
       - name: Uji guardrail konsultasi
         run: python scripts/test_chat_guard.py
 
+      # Sinyal rantai redirect: link pendek -> domain tujuan. Ini serangan
+      # paling umum ke pengguna non-teknis, dan ujinya menjaga DUA sisi —
+      # link pendek berbahaya terdeteksi, situs resmi (bca.co.id) tidak
+      # ikut dicurigai. Bagian yang butuh jaringan melewati diri sendiri
+      # kalau runner tidak punya koneksi.
+      - name: Uji rantai redirect
+        run: python scripts/test_redirect_chain.py
+
   test-berapi:
     name: Uji yang butuh API key
     runs-on: ubuntu-latest

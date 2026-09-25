@@ -294,6 +294,29 @@ def _weak_signals(heuristics: dict) -> list:
     return signals
 
 
+def _sinyal_rantai_redirect(url: str) -> list:
+    """
+    Sinyal dari rantai redirect, dibungkus supaya TIDAK PERNAH menggagalkan
+    pipeline.
+
+    Kenapa dipisah dari `_weak_signals`: fungsi itu murni (tidak menyentuh
+    jaringan), sedangkan yang ini melakukan permintaan HTTP dan whois. Kalau
+    keduanya digabung, uji `_weak_signals` yang tidak butuh jaringan jadi ikut
+    butuh jaringan — dan lebih buruk lagi, satu timeout di sini bisa membatalkan
+    seluruh penilaian URL kalau tidak ditangkap.
+
+    Modul `redirect_chain` sudah menangkap semua kesalahannya sendiri; ini
+    lapis kedua untuk hal yang tidak terduga.
+    """
+    try:
+        from scripts.redirect_chain import sinyal_rantai
+        return sinyal_rantai(url)
+    except Exception as e:
+        print(f"    [!] Sinyal rantai redirect dilewati untuk {url}: "
+              f"{type(e).__name__}: {e}")
+        return []
+
+
 async def process_threat_pipeline(
     sender_id: str,
     platform: str,
@@ -364,6 +387,18 @@ async def process_threat_pipeline(
                     # Tidak ada scanner yang memvonis. Apakah ada sinyal lemah?
                     # Kalau ya, URL ini masuk zona abu-abu dan Hermes yang menilai.
                     sig = _weak_signals(heuristics)
+
+                    # Sinyal dari RANTAI redirect. Dinilai di sini, bukan di
+                    # dalam `_weak_signals`, karena butuh jaringan — dan hanya
+                    # saat tidak ada scanner yang sudah memvonis. URL yang sudah
+                    # terbukti berbahaya tidak perlu diperiksa lagi: hasilnya
+                    # tidak akan mengubah keputusan mana pun, tapi ongkos
+                    # waktunya nyata (satu permintaan HTTP tiap hop + whois).
+                    sig_rantai = _sinyal_rantai_redirect(url)
+                    if sig_rantai:
+                        sig = list(sig) + sig_rantai
+                        url_data["redirect_signals"] = sig_rantai
+
                     if sig:
                         weak_signal_urls.append({"url": url, "signals": sig, "heuristics": heuristics})
 

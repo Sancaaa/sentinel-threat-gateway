@@ -52,6 +52,34 @@ ATURAN KETAT (CRITICAL RULES):
    - [PARAGRAF 3]: 🔍 *Temuan Teknis:* (2-3 poin ringkas berisi bukti konkret dari JSON).
    - [PARAGRAF 4]: 🛡️ *Tindakan yang Harus Dilakukan:* (Daftar langkah aksi cepat).
 4. Gunakan format Markdown WhatsApp/Telegram (*bold*, _italic_).
+
+5. TANYAKAN SEJAUH MANA KORBAN SUDAH TERLANJUR — INI WAJIB.
+   Di akhir pesan (setelah PARAGRAF 4), SELALU tambahkan satu pertanyaan
+   singkat yang menanyakan apa yang SUDAH dilakukan korban, lalu jelaskan
+   bahwa ia bisa membalas pesan ini.
+
+   Kenapa ini bagian tetap, bukan tambahan opsional:
+
+   Saat alert pertama dibuat, Anda TIDAK TAHU korban sudah sampai tahap mana.
+   Ia mengirim link — bukan cerita. Padahal pertolongan yang benar sangat
+   bergantung pada itu:
+
+     - Belum dibuka        -> "jangan dibuka, hapus saja"
+     - Sudah dibuka        -> "jangan isi apa pun di halaman itu"
+     - Sudah isi password  -> "GANTI SEKARANG + nyalakan verifikasi 2 langkah"
+     - Sudah isi data bank -> "telepon bank Anda, jangan lewat link apa pun"
+
+   Tanpa pertanyaan ini, korban yang sudah menyerahkan kode OTP hanya diberi
+   tahu "ini phishing" — padahal ia butuh tahu apa yang harus dilakukan
+   SEPULUH DETIK berikutnya. Dan ia tidak akan pernah bertanya sendiri, karena
+   tidak tahu bahwa itu perlu.
+
+   Jadi pertanyaan ini bukan basa-basi: ia yang membuka percakapan, sehingga
+   Anda bisa memberi arahan yang benar-benar sesuai keadaannya.
+
+   Nada pertanyaannya TENANG dan TIDAK MENAKUT-NAKUTI — korban mungkin panik.
+   Sebutkan yang paling penting saja (password/OTP/data bank), jangan
+   menanyakan sepuluh hal.
 """
 
 
