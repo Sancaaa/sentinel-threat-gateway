@@ -1,21 +1,275 @@
 # SENTINEL Threat Gateway
 
-Penyaring ancaman keamanan untuk **WhatsApp**: mendeteksi malware, phishing, dan
-pemalsuan ekstensi file pada lampiran serta tautan yang masuk ke chat, lalu
-mengirim peringatan berbahasa manusia ke korban — di chat yang sama, tanpa
-korban perlu membuka aplikasi atau dashboard apa pun.
+**Hermes** adalah agen LLM yang menyelidiki ancaman di dalam WhatsApp: ia
+membaca lampiran dan tautan yang masuk, memilih sendiri tool mana yang perlu
+dipanggil untuk membuktikan kecurigaan, lalu menulis peringatan berbahasa
+manusia ke korban — di chat yang sama, tanpa korban membuka aplikasi apa pun.
 
-Verifikasi berlapis: hash SHA-256, pembongkaran isi berkas (PDF, arsip, dokumen
-Office), heuristik DOM, Google Safe Browsing, VirusTotal, rantai redirect WHOIS/DNS,
-dan terakhir **Hermes** — agent LLM yang bisa memanggil tool sendiri untuk
-menyelidiki zona abu-abu yang tidak bisa diputuskan scanner deterministik.
+Hermes bukan pembungkus LLM biasa. Ia **agen dengan 7 tool**, dan ia mengambil
+keputusan yang tidak bisa diambil pipeline deterministik: ketika tidak ada
+scanner yang memvonis tetapi ada beberapa hal yang tidak beres, Hermes yang
+menyelidiki dan memutuskan.
+
+```text
+Tautan mencurigakan masuk ke WhatsApp
+        │
+        ▼
+Scanner deterministik: Safe Browsing CLEAN, heuristik DOM tidak yakin
+        │
+        ▼
+  ┌──────────────────────────────────────────────────┐
+  │  HERMES AGENT                                    │
+  │                                                  │
+  │  STEP 1  whois_lookup("bca-verifikasi.xyz")      │
+  │          → umur 4 hari, domain_baru: true        │
+  │                                                  │
+  │  STEP 2  dns_lookup("bca-verifikasi.xyz")        │
+  │          → tidak punya MX                        │
+  │                                                  │
+  │  STEP 3  fetch_page_text(url)                    │
+  │          → judul "Login BCA", ada form password  │
+  │                                                  │
+  │  STEP 4  Berhenti. Menyimpulkan.                 │
+  │          STATUS: SUSPICIOUS | domain baru +      │
+  │          form kredensial meniru BCA              │
+  └──────────────────────────────────────────────────┘
+        │
+        ▼
+Alert dikirim ke korban + membuka percakapan konsultasi
+```
+
+Satu nomor WhatsApp bot, banyak nomor client tertaut. Korban cukup mengirim
+link atau file seperti biasa — nol friksi, tidak ada aplikasi baru yang perlu
+dipasang.
+
+**Untuk juri & pembaca baru:** [§1 Hermes](#1-hermes--agen-llm-di-inti-sentinel)
+adalah inti proyek ini. Detail konfigurasi, instalasi, dan tutorial ada di
+bagian belakang.
 
 ---
 
-## 1. Status Proyek
+## 1. Hermes — Agen LLM di Inti SENTINEL
+
+### Kenapa SENTINEL butuh agen, bukan sekadar scanner
+
+Scanner deterministik hanya bisa menjawab pertanyaan yang sudah diprogramkan:
+"apakah URL ini ada di daftar hitam Google?", "apakah hash ini dikenal
+VirusTotal?", "apakah halaman ini punya form password?". Tiga pertanyaan itu
+punya kelemahan yang sama, dan kelemahan itulah yang jadi celah penyerang:
+
+| Kelemahan scanner | Akibat nyata |
+|---|---|
+| Daftar hitam selalu terlambat | URL phishing baru belum terdaftar di mana pun saat korban pertama menerimanya |
+| Hash hanya mengenal berkas yang sudah pernah dilihat | `Undangan.zip` berisi `Undangan.apk` tidak dikenal — arsipnya belum pernah dipindai |
+| Aturan tidak bisa menalar konteks | Halaman berjudul "Login BCA" di domain acak lolos, karena tidak ada aturan yang menangkap "kombinasi ini janggal" |
+
+Di titik-titik itulah **Hermes dipanggil**. Ia bukan pengganti scanner — ia
+lapisan yang menangani tepat apa yang scanner tidak bisa jawab.
+
+### Tiga mode Hermes
+
+Satu modul (`scripts/ai_hermes.py`), tiga mode dengan prompt yang terpisah
+karena kebutuhannya berbeda:
+
+| Mode | Fungsi | Prompt | Kapan dipakai |
+|---|---|---|---|
+| **Alert** | Merangkai laporan JSON jadi pesan peringatan | `SYSTEM_PROMPT` | Setiap kali ada temuan berbahaya |
+| **Konsultasi** | Menjawab korban yang mengobrol balik | `CHAT_SYSTEM_PROMPT` | Korban membalas alert ("saya kepencet linknya") |
+| **Agent** | Menyelidiki dengan memanggil tool | `AGENT_SYSTEM_PROMPT` | Zona abu-abu + triage sebelum upload VirusTotal |
+
+> **Kenapa prompt-nya dipisah.** `SYSTEM_PROMPT` adalah *spec format laporan*
+> — header badge, empat paragraf wajib. Kalau dipakai untuk mengobrol, korban
+> yang cuma bertanya "gimana ya?" akan dibalas dengan format laporan scan.
+> Karena itu mode konsultasi punya prompt sendiri. Yang **tetap sama** di
+> ketiganya: larangan mengarang temuan.
+
+### Tool yang bisa dipanggil Hermes
+
+Tujuh tool di `scripts/hermes_tools.py`, dengan kontrak seragam: menerima
+argumen sederhana, mengembalikan dict JSON-serializable, dan **tidak pernah
+melempar exception** — kegagalan dikembalikan sebagai `{"ok": false, "error": ...}`
+supaya agent bisa mengoreksi diri, bukan crash.
+
+| Tool | Yang dijawab | Kenapa penting |
+|---|---|---|
+| `vt_hash_lookup` | Reputasi berkas di VirusTotal | 0 byte bandwidth, instan |
+| `url_heuristics` | Form password, peniruan merek, TLD berisiko | Mengunci indikator phishing paling umum |
+| `safe_browsing` | Terdaftar di Google Safe Browsing? | Otoritatif — tapi lambat soal phishing baru |
+| `osint_search` | Apa kata internet tentang domain/malware ini? | Menangkap kampanye yang belum masuk database |
+| `fetch_page_text` | Isi & judul halaman | **Ini yang membedakan agent dari scanner**: membiarkan LLM menilai konteks, bukan sekadar ada/tidaknya form |
+| `whois_lookup` | Umur & pemilik domain | **Bukti phishing yang mandiri** — domain penipuan hampir selalu berumur beberapa hari |
+| `dns_lookup` | Catatan A/MX/NS/TXT | Domain phishing sering tidak punya MX karena tidak berniat menerima balasan |
+
+`whois_lookup` dan `dns_lookup` sengaja diprioritaskan: keduanya **tidak butuh
+API key** dan tidak bisa diblokir seperti mesin pencari, jadi Hermes tetap
+punya bukti kuat saat OSINT sedang mati.
+
+### Loop agent: cara Hermes menalar
+
+`run_hermes_agent()` di `scripts/ai_hermes.py:692` menjalankan loop
+function-calling:
+
+```text
+1. Kirim konteks awal + schema 7 tool ke LLM
+2. LLM memilih: panggil tool, atau sudahi dengan kesimpulan?
+   ├── Panggil tool → jalankan, kembalikan hasil, ulangi
+   └── Selesai      → baca baris "STATUS: ..." dari jawaban
+3. Batas keras 6 langkah (MAX_AGENT_STEPS)
+   └── Kalau habis: paksa LLM menyimpulkan TANPA tool,
+       supaya penyelidikan yang sudah jalan tidak terbuang
+```
+
+**Empat mekanisme yang membuat loop ini tidak boros dan tidak salah:**
+
+| Mekanisme | Masalah yang dicegah |
+|---|---|
+| **Cache hasil tool** (`cache`) | LLM sering memanggil tool yang sama dengan argumen identik. Tanpa ini, satu penyelidikan membakar kuota untuk pertanyaan yang sama |
+| **Pemutus tool mati** (`gagal_berulang`, batas 2) | Terbukti terjadi: satu langkah memanggil `osint_search` tiga kali dengan tiga rumusan berbeda, padahal ketiganya ditolak. Cache biasa tidak menolong karena kuncinya memuat argumen |
+| **Truncation 6000 char** | Satu halaman berita bisa menghabiskan konteks LLM |
+| **Fallback ke mode Alert** | Kalau agent gagal total, korban tetap dapat laporan — dari `generate_hermes_alert()` |
+
+### Yang paling menentukan: disiplin tiga-keadaan
+
+Ini keputusan desain terpenting di Hermes, dan alasan ia tidak menyesatkan
+korban.
+
+LLM punya kecenderungan alami membaca **"tool gagal" sebagai "tidak ada
+ancaman"**. Prompt agent melarangnya secara eksplisit:
+
+> *"Tool gagal" BUKAN "tidak ada ancaman". Kalau sebuah tool mengembalikan
+> `ok: false`, artinya pertanyaan itu BELUM TERJAWAB — bukan terjawab "aman".*
+
+Prompt saja tidak cukup, jadi kontraknya ditegakkan di kode. Setiap tool
+membedakan tiga keadaan, dan nilainya tidak pernah disamakan:
+
+| Keadaan | Tool mengembalikan | Arti bagi agent |
+|---|---|---|
+| Diperiksa, ada ancaman | `ok: true` + temuan | Bukti kuat |
+| Diperiksa, bersih | `ok: true`, tanpa temuan | Bukti bahwa ini aman |
+| **Tidak bisa diperiksa** | `ok: false`, `checked: false` | **Bukti kosong — jangan turunkan kecurigaan** |
+
+Contoh nyata di `tool_osint_search` (`hermes_tools.py:141`): kalau **semua**
+penyedia pencarian gagal, hasilnya `ok: false`. Kalau pencariannya berhasil
+tapi memang tidak ada hasil, hasilnya `ok: true` dengan catatan *"Ini bukan
+bukti bahwa domainnya aman."* Dua keadaan yang terlihat sama bagi manusia ini
+dibedakan tegas, karena menyamakannya membuat agent menalar di atas premis palsu.
+
+Contoh di `tool_whois_lookup` (`hermes_tools.py:241`): WHOIS kosong pada domain
+yang jelas ada biasanya berarti **registry menolak menjawab** (umum pada
+`.xyz`/`.top`), bukan bahwa domainnya tidak terdaftar. Tool mengembalikan
+`ok: false` beserta instruksi eksplisit: *"Ini BUKAN bukti domain tidak
+terdaftar; pakai dns_lookup untuk memastikan."*
+
+### Batas kewenangan Hermes
+
+Hermes **tidak pernah memvonis berkas "berbahaya"**, dan **tidak pernah
+menurunkan** status yang sudah ditetapkan scanner deterministik. Ia hanya bisa
+**menaikkan** ke `SUSPICIOUS` (`main.py:680-690, 720-722`).
+
+Prompt agent mengunci ini:
+
+> *"ANDA TIDAK BOLEH MENYIMPULKAN SEBUAH LINK 'PASTI BERBAHAYA' kecuali ada
+> bukti kuat. Tanpa bukti kuat, kategorikan sebagai mencurigakan."*
+
+Pembagiannya disengaja:
+
+| Pihak | Boleh memutuskan |
+|---|---|
+| Scanner deterministik | **Berbahaya** (`CRITICAL`) — berdasarkan bukti yang bisa diverifikasi ulang |
+| Hermes | **Mencurigakan** (`SUSPICIOUS`) — berdasarkan penalaran atas konteks |
+
+Kalau Hermes boleh memvonis "berbahaya", satu halusinasi LLM cukup untuk
+menuduh kiriman yang sah sebagai malware.
+
+### Hermes sebagai pembuka percakapan
+
+Ini bagian yang paling berdampak ke korban, dan sering terlewat.
+
+Setiap alert **wajib** diakhiri pertanyaan tentang apa yang **sudah**
+dilakukan korban. Alasannya ada di `ai_hermes.py:56-82`:
+
+Saat alert pertama dibuat, Hermes tidak tahu korban sudah sampai tahap mana —
+ia mengirim link, bukan cerita. Padahal pertolongan yang benar bergantung
+sepenuhnya pada itu:
+
+| Keadaan korban | Yang harus dilakukan |
+|---|---|
+| Belum dibuka | "Jangan dibuka, hapus saja" |
+| Sudah dibuka | "Jangan isi apa pun di halaman itu" |
+| Sudah isi password | "GANTI SEKARANG + nyalakan verifikasi 2 langkah" |
+| Sudah isi data bank | "Telepon bank Anda, jangan lewat link apa pun" |
+
+Tanpa pertanyaan itu, korban yang sudah menyerahkan kode OTP hanya diberi tahu
+"ini phishing" — padahal yang ia butuhkan adalah tahu apa yang harus dilakukan
+**sepuluh detik berikutnya**. Dan ia tidak akan bertanya sendiri, karena tidak
+tahu bahwa itu perlu.
+
+Pertanyaan itu membuka percakapan. Balasan korban masuk ke mode **Konsultasi**,
+dengan riwayat percakapan disimpan di `CHAT_MEMORY` (`main.py:43`) sehingga
+Hermes ingat konteks alert sebelumnya.
+
+### Guardrail: Hermes dijaga kode, bukan hanya prompt
+
+Prompt adalah lapis terakhir, bukan pertahanan utama — LLM bisa dibujuk dengan
+desakan, kode tidak. Karena itu `scripts/chat_guard.py` memeriksa **sebelum**
+LLM dipanggil:
+
+* **Rate limit per pengirim** — spam dibatasi, dan penolakan dikirim sekali
+  saja lalu jeda senyap (bukan membanjiri korban dengan pesan penolakan).
+* **Filter topik** — permintaan di luar peran ditolak tanpa memanggil LLM sama
+  sekali, sehingga hemat satu panggilan API penuh per pesan yang ditolak.
+
+Menolak di sini menghemat biaya; prompt di `CHAT_SYSTEM_PROMPT` menangani
+kasus yang lolos.
+
+### Failover LLM
+
+`_call_llm()` (`ai_hermes.py:509`) mencoba dua penyedia berurutan:
+
+| Prioritas | Penyedia | Model default | Timeout |
+|---|---|---|---|
+| 1 | API Panitia | `oc/hy3-free` | 15 detik |
+| 2 | DeepSeek | `deepseek-chat` | 30 detik |
+
+Aturan yang tidak boleh dilanggar: **detail exception tidak pernah dikirim ke
+pengguna**. Terbukti terjadi — DeepSeek pernah membalas `"Authentication Fails,
+Your api key: **443d is invalid"`, dan potongan API key itu ikut terkirim ke
+pesan WhatsApp client **dan** tersimpan di log PM2. Sekarang pesan kegagalan
+selalu berupa teks umum, sementara detail aslinya hanya masuk log server.
+
+### Integrasi Hermes framework panitia (belum tersambung)
+
+`scripts/ai_hermes_local.py` adalah integrasi ke **framework Hermes milik
+panitia** — bukan DeepSeek. Ia memanggil `hermes-cli` lewat subprocess
+(`/root/.hermes/bin/hermes-cli ask "<prompt>"`) dan menyerahkan instruksi
+gaya bahasa ke `SOUL.md` di server panitia.
+
+**Status: sudah ditulis, belum tersambung.** Tidak ada satu pun modul yang
+mengimpornya; `main.py:17` hanya mengimpor `scripts.ai_hermes`. Jadi jalur yang
+benar-benar berjalan di produksi adalah `ai_hermes.py` (Panitia API → DeepSeek),
+bukan framework lokal. Dicatat di sini apa adanya supaya tidak menyesatkan.
+
+---
+
+## 2. Arsitektur Sistem
+
+### Tech stack
+
+| Lapisan | Teknologi | Dipakai untuk |
+|---|---|---|
+| **Agen LLM** | OpenAI Python SDK (function calling), DeepSeek / API Panitia | Hermes: alert, konsultasi, agent |
+| **Intelijen** | VirusTotal v3, Google Safe Browsing v4, WHOIS, DNS, DuckDuckGo | Lapis 3 & 4, plus 7 tool Hermes |
+| **Backend** | Python 3.10+, FastAPI, Uvicorn, Pydantic | Core Pipeline, validasi payload |
+| **Gateway** | Node.js 18+, Baileys, Express | Bot WhatsApp, pairing, monitoring |
+| **Parsing berkas** | pypdf, PyMuPDF, zipfile/tarfile, rarfile, py7zr, BeautifulSoup | Membongkar PDF, arsip, dokumen Office, DOM |
+| **Proses** | PM2 | Menjaga Core & bot tetap hidup |
+| **CI/CD** | GitHub Actions | Uji otomatis + deploy ke VPS |
+
+### Peta komponen
 
 | Komponen | Status | Keterangan |
 |---|---|---|
+| **Hermes** (`scripts/ai_hermes.py`, `hermes_tools.py`) | **Inti** | Agen LLM — lihat §1 |
 | Gateway WhatsApp (`wa_gateway/index.js`) | **Aktif** | Satu-satunya jalur masuk |
 | Core Pipeline (`main.py`) | **Aktif** | FastAPI, port 8000 |
 | Mock Server (`mock_server/`) | Aktif | Untuk demo & pengujian tanpa kuota API |
@@ -37,9 +291,7 @@ Artinya kode Telegram belum mati total — hanya **tidak ada yang memanggilnya**
 Endpoint `/webhook/chat` secara eksplisit menolak platform selain WhatsApp
 (baris 913).
 
----
-
-## 2. Arsitektur Sistem
+### Alur lengkap
 
 ```text
 [ WhatsApp — satu nomor bot utama, banyak nomor client tertaut ]
