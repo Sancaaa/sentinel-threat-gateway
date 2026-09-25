@@ -10,7 +10,7 @@ from typing import Optional
 from pydantic import BaseModel, field_validator
 from typing import List
 
-from scripts.pdf_link_extractor import extract_links_from_pdf
+from scripts.pdf_link_extractor import periksa_pdf
 from scripts.vt_client import check_file_hash_vt, upload_and_scan_file_vt
 from scripts.dom_phishing_detector import analyze_url_heuristics
 from scripts.safebrowsing_client import check_url_safebrowsing
@@ -347,11 +347,41 @@ async def process_threat_pipeline(
         weak_signal_urls = []   # kandidat zona abu-abu (Tingkat 3)
         catatan_arsip = []      # hasil pemeriksaan isi arsip (Lapis 2b)
         catatan_office = []     # hasil pemeriksaan dokumen Office (Lapis 2c)
+        catatan_pdf = []        # hasil pemeriksaan PDF (Lapis 2a)
 
-        if file_path and file_path.endswith('.pdf'):
-            print("[Lapis 2] Mengekstrak PDF...")
-            pdf_urls = extract_links_from_pdf(file_path)
-            extracted_urls.extend(pdf_urls)
+        # --- Lapis 2a: BUKA ISI PDF ---------------------------------------
+        #
+        # Kenapa memakai `periksa_pdf`, bukan `extract_links_from_pdf`:
+        #
+        # Bentuk lama mengembalikan daftar kosong untuk LIMA keadaan berbeda —
+        # berkas tidak ada, bukan PDF, PDF rusak, PDF terkunci, dan PDF bersih
+        # tanpa link. Pemanggilnya tidak punya cara membedakan "sudah
+        # diperiksa, tidak ada link" dari "tidak bisa dibaca sama sekali".
+        #
+        # Untuk PDF itu penting: PDF yang gagal dibuka bisa saja justru berisi
+        # link phishing, dan tanpa pembedaan ia lewat tanpa satu pun jejak.
+        # Kalau gagal, itu harus terlihat — di log DAN di catatan Hermes.
+        if file_path and os.path.basename(file_path).lower().endswith('.pdf'):
+            print("[Lapis 2a] Mengekstrak PDF...")
+            hasil_pdf = periksa_pdf(file_path)
+            extracted_urls.extend(hasil_pdf.get("url", []))
+
+            if not hasil_pdf.get("ok"):
+                print(f"    [!] PDF TIDAK BISA DIPERIKSA: "
+                      f"{hasil_pdf.get('error', 'sebab tidak diketahui')}")
+                catatan_pdf.append(
+                    f"Lampiran PDF tidak bisa dibuka oleh pemindai "
+                    f"({hasil_pdf.get('error', 'sebab tidak diketahui')}). "
+                    f"Ini bukan berarti aman — isinya belum pernah diperiksa."
+                )
+            else:
+                if hasil_pdf.get("peringatan"):
+                    print(f"    [!] {hasil_pdf['peringatan']}")
+                    catatan_pdf.append(
+                        f"Catatan teknis pemindaian PDF: "
+                        f"{hasil_pdf['peringatan']}.")
+                print(f"    -> {len(hasil_pdf.get('url', []))} link ditemukan "
+                      f"di dalam PDF.")
 
         # --- Lapis 2b: BUKA ISI ARSIP -------------------------------------
         #
@@ -607,32 +637,28 @@ async def process_threat_pipeline(
 
                     # ⚠️  BERHASIL DIUNGGAH BUKAN BERARTI BERBAHAYA.
                     #
-                    # Sampai di sini, `upload_result.get("status") == "SUCCESS"`
-                    # dipakai sebagai bukti bahaya. Yang sebenarnya dibuktikan
-                    # status itu hanyalah **berkasnya naik ke VirusTotal**.
+                    # Kode lama memakai `upload_result["status"] == "SUCCESS"`
+                    # sebagai bukti bahaya. Status itu hanya berarti berkasnya
+                    # DITERIMA VirusTotal: responsnya cuma
+                    # `{"id": ..., "type": "analysis"}`, yaitu tanda terima,
+                    # bukan hasil pindai.
                     #
-                    # Akibatnya nyata dan sudah terlihat: arsip FOTO LIBURAN
-                    # yang belum pernah dilihat VirusTotal menjadi CRITICAL —
-                    # bukan karena ada apa pun di dalamnya, tapi karena
-                    # "SUCCESS" berarti "terkirim", bukan "berbahaya".
+                    # Akibatnya nyata: arsip FOTO LIBURAN yang belum pernah
+                    # dilihat VirusTotal menjadi CRITICAL — bukan karena ada
+                    # apa pun di dalamnya, tapi karena unggahannya berhasil.
                     # Setiap kiriman wajar yang belum pernah dipindai akan
-                    # memicu alert. Korban yang dibanjiri peringatan palsu
+                    # memicu alert, dan korban yang dibanjiri peringatan palsu
                     # akan mengabaikan peringatan yang benar.
                     #
-                    # Hasil pemindaian sesungguhnya ada di `positives` dan
-                    # `scans` dari `upload_result`. Itu yang dibaca sekarang.
-                    # Yang dibaca adalah HASIL PEMINDAIAN, bukan status unggah.
-                    #
-                    # `SUCCESS` di sini hanya berarti "berkasnya diterima
-                    # VirusTotal" — ia tidak memuat satu pun hasil analisis.
                     # Keputusan hanya boleh diambil dari `checked` (apakah
                     # analisisnya benar-benar bisa dibaca) dan `positives`
-                    # (berapa mesin menandai berbahaya).
+                    # (berapa mesin menandai berbahaya):
+                    #   checked=False             -> tidak diperiksa; jangan simpulkan
+                    #   checked=True, positives>0 -> berbahaya
+                    #   checked=True, positives=0 -> bersih
                     #
-                    # Tiga keadaan, dan hanya yang tengah yang boleh jadi vonis:
-                    #   checked=False            -> tidak diperiksa; jangan simpulkan
-                    #   checked=True, positives>0-> berbahaya
-                    #   checked=True, positives=0-> bersih
+                    # Uji regresi: test_vt_states.py::
+                    # test_upload_sukses_bukan_bukti_bahaya
                     if not upload_result.get("checked"):
                         print("    [!] Berkas terunggah tapi hasil pindainya "
                               "belum bisa dibaca — tidak ada vonis. "
@@ -673,6 +699,7 @@ async def process_threat_pipeline(
                 "url_sinyal_lemah": weak_signal_urls,
                 "catatan_arsip": catatan_arsip,
                 "catatan_office": catatan_office,
+                "catatan_pdf": catatan_pdf,
                 "catatan": (
                     "Status deterministik sudah ditetapkan oleh scanner. Tugas Anda "
                     "memverifikasi dan menaikkan status ke SUSPICIOUS bila ada bukti "

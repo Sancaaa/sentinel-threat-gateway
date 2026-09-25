@@ -2,6 +2,28 @@ requests>=2.28.0
 beautifulsoup4>=4.12.0
 pypdf>=3.17.0
 
+# --- PDF: parser kedua, dan kenapa ia BUKAN opsional ---------------------
+#
+# `scripts/pdf_link_extractor.py` memakai tiga jalur, dan hanya dua di
+# antaranya parser PDF sungguhan: `pypdf` dan PyMuPDF (`fitz`). Jalur ketiga
+# hanya regex atas byte mentah.
+#
+# `fitz` sempat TIDAK ada di berkas ini. Di laptop pengembang ia terpasang,
+# jadi semuanya tampak berjalan — di server, jalur kedua diam-diam tidak
+# pernah ada, dan TIDAK ADA satu pun tanda di log. Itu jenis kegagalan yang
+# paling sulit terlihat: bukan error, tapi kemampuan yang hilang tanpa suara.
+#
+# Dan yang hilang itu bukan sekadar cadangan. Hampir semua PDF sungguhan
+# mengompres isinya (`/Filter/FlateDecode`) dan banyak yang menulis teks
+# sebagai string heksadesimal (`<42756b61>`); URL di dalamnya tidak ada di
+# byte mentah, jadi regex tidak akan pernah menemukannya. Diperiksa di uji:
+# `scripts/test_pdf_extractor.py::test_url_heksadesimal_terbaca`.
+#
+# Kalau `fitz` gagal dipasang di server, `periksa_pdf()` tetap melaporkan
+# `peringatan` dan menyebut jalur mana yang gagal — jadi kehilangannya
+# terlihat, bukan senyap.
+PyMuPDF>=1.24.0
+
 # Pipeline Dependencies
 fastapi
 uvicorn

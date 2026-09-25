@@ -81,6 +81,17 @@ jobs:
       - name: Uji pemeriksa dokumen Office
         run: python scripts/test_office_inspector.py
 
+      # Dua sisi, dan sisi keduanya yang mudah terlupa: URL yang ada harus
+      # ditemukan PERSIS (bukan terpotong di tanda kurung, bukan domain yang
+      # salah), DAN berkas yang tidak bisa dibaca harus melaporkan kegagalan —
+      # bukan daftar kosong yang tampak seperti "sudah diperiksa, bersih".
+      #
+      # Uji ini juga mengunci asumsi perilaku PyMuPDF yang jadi dasar
+      # pemeriksaan di dalamnya, supaya perubahan perilaku di versi
+      # mendatang gagal di sini, bukan diam-diam di server.
+      - name: Uji ekstraktor link PDF
+        run: python scripts/test_pdf_extractor.py
+
   test-berapi:
     name: Uji yang butuh API key
     runs-on: ubuntu-latest
