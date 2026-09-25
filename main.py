@@ -40,6 +40,26 @@ QUARANTINE_DIR = os.path.abspath(os.getenv("SENTINEL_QUARANTINE_DIR", "./quarant
 # Format: { "sender_id": [ {"role": "assistant", "content": "..."}, {"role": "user", "content": "..."}, ... ] }
 CHAT_MEMORY = {}
 
+# Sabuk pengaman terakhir anti-pantulan konsultasi.
+#
+# Kenapa perlu, padahal gateway sudah memblokir pesan isFromMe:
+#
+# Gerbang di gateway adalah lapis PERTAMA, dan ia hanya sekuat asumsi yang
+# dipakai Baileys. Kalau `msg.key.fromMe` salah lapor di satu versi/library,
+# atau ada jalur lain yang mengirim balasan bot kembali ke webhook, loop-nya
+# hidup lagi — dan loop ini sudah pernah terjadi sekali, biayanya satu
+# panggilan DeepSeek per putaran tanpa henti.
+#
+# Jadi di sini diukur hal yang LEBIH PASTI daripada isFromMe: teksnya sendiri.
+# Balasan konsultasi SEBELUMNYA dikirim oleh kita. Kalau pesan yang masuk
+# identik dengan balasan terakhir untuk pengguna itu, ia bukan pesan manusia —
+# manusia tidak mengirim ulang paragraf yang sama persis.
+#
+# ⚠️  Ini BUKAN rate limit. chat_guard hanya MENGHAMBAT spam (dan jeda
+# senyapnya membuat bot diam, bukan berhenti) — pantulan tetap berjalan saat
+# jeda habis. Yang ini MEMUTUS: pengirimannya tidak pernah dilakukan.
+_BALASAN_TERAKHIR = {}
+
 
 # ---------- Pydantic Model untuk Validasi Input (bonus: M7 partial fix) ----------
 
@@ -551,6 +571,20 @@ async def process_chat_reply(payload: ChatPayload):
     try:
         print(f"\n[Chat] Memproses balasan dari {payload.sender_id}: \"{payload.message[:50]}...\"")
 
+        # --- ANTI-PANTULAN, SEBELUM GUARDRAIL DAN SEBELUM LLM ---
+        #
+        # Diperiksa paling awal karena ini yang paling murah: tidak memanggil
+        # LLM, tidak menyentuh rate limit, dan yang paling penting — memutus
+        # loop di panggilan PERTAMA, bukan setelah kuota terbakar.
+        masuk = (payload.message or "").strip()
+        terakhir = _BALASAN_TERAKHIR.get(payload.sender_id)
+        if masuk and terakhir and masuk == terakhir.strip():
+            print(
+                "[Chat] 🔁 Pesan identik dengan balasan terakhir kita sendiri "
+                "— diabaikan (anti-pantulan). Tidak ada panggilan LLM."
+            )
+            return
+
         # --- GUARDRAIL, SEBELUM LLM DIPANGGIL ---
         #
         # Ditaruh paling atas dengan sengaja: rate limit dan filter topik
@@ -585,8 +619,13 @@ async def process_chat_reply(payload: ChatPayload):
         # Batasi histori maks 10 pesan terakhir agar RAM tidak membengkak
         CHAT_MEMORY[payload.sender_id] = history[-10:]
 
-        # Kirim balasan ke user
+        # Kirim balasan ke user, lalu CATAT apa yang barusan kita kirim.
+        #
+        # Dicatat SESUDAH kirim dan tanpa memandang hasilnya: yang dibandingkan
+        # di awal fungsi adalah teks, bukan status pengiriman.
         send_alert_to_user(payload.sender_id, payload.platform, ai_reply, payload.msg_id)
+        if ai_reply:
+            _BALASAN_TERAKHIR[payload.sender_id] = ai_reply.strip()
 
     except Exception as e:
         print(f"[Chat Error] {e}")
@@ -598,7 +637,37 @@ async def chat_reply(
     background_tasks: BackgroundTasks,
     x_api_key: Optional[str] = Header(None, alias="X-API-Key")
 ):
-    """[P3] Endpoint untuk menerima balasan chat interaktif dari user WA/Telegram."""
+    """
+    [P3] Endpoint untuk menerima balasan chat interaktif dari user WA/Telegram.
+
+    ⚠️  HANYA GATEWAY YANG BOLEH MEMANGGIL INI. Jangan disambungkan ke jalur lain.
+
+    Kenapa batas ini ditegakkan di kode, bukan sekadar disepakati:
+
+    Bug nyata yang pernah terjadi: endpoint ini dulu dipakai untuk memproses
+    SETIAP pesan WhatsApp yang masuk ke nomor bot, termasuk percakapan pribadi
+    client dengan orang lain ("chat ke temen"). Bot ikut menjawab obrolan yang
+    sama sekali bukan urusannya — membocorkan ke lawan bicara bahwa nomor ini
+    dipegang sebuah sistem otomatis, dan menjawab pertanyaan yang tidak
+    ditujukan kepadanya.
+
+    Akarnya: siapa yang memanggil endpoint ini hanya ditentukan oleh KODE DI
+    SISI PEMANGGIL (wa_gateway/index.js). Begitu ada jalur pemanggil baru —
+    atau seseorang mengaktifkan lagi pemrosesan pesan dari siapa pun — bot
+    kembali menyadap chat pribadi, tanpa satu pun tanda di Core.
+
+    Jadi di sini diperiksa syarat yang HARUS benar apa pun yang terjadi di
+    sisi pemanggil:
+
+        sender_id  = NOMOR CLIENT TERTAUT (tujuan balasan).
+                     Gateway selalu mengisinya dengan nomor client.
+        platform   = "whatsapp" (eksplisit).
+
+    Kalau gateway mengirim sender_id berupa JID (`...@s.whatsapp.net`,
+    `...@lid`, `...@g.us`) atau nama sesi internal (`gateway`), itu berarti
+    ia meneruskan identitas PENGIRIM, bukan tujuan. Balasan akan salah alamat
+    atau masuk ke grup — tolak, dan catat supaya terlihat di log.
+    """
     # Verifikasi API Key
     verify_api_key(x_api_key)
 
@@ -608,6 +677,29 @@ async def chat_reply(
         payload = ChatPayload(**body)
     except Exception as e:
         raise HTTPException(status_code=422, detail=f"Payload tidak valid: {str(e)}")
+
+    # --- BATAS PEMANGGIL ---
+    #
+    # Hanya WhatsApp. Telegram punya jalur sendiri (`tele_gateway.py`), dan
+    # membiarkan platform lain masuk ke sini berarti balasan konsultasi ikut
+    # dikirim ke saluran yang tidak pernah memintanya.
+    if (payload.platform or "").lower() != "whatsapp":
+        print(f"[Chat] ⛔ Ditolak — platform tidak dikenal: {payload.platform!r}")
+        raise HTTPException(status_code=400, detail="Platform tidak didukung endpoint ini")
+
+    # sender_id WAJIB nomor client tertaut, bukan JID dan bukan nama sesi.
+    # Lihat penjelasan panjang di docstring di atas.
+    bersih = (payload.sender_id or "").strip()
+    if "@" in bersih or not bersih.isdigit():
+        print(
+            f"[Chat] ⛔ Ditolak — sender_id bukan nomor client: {bersih!r}. "
+            f"Gateway seharusnya mengirim NOMOR CLIENT (tujuan balasan), "
+            f"bukan identitas pengirim. Balasan tidak dikirim."
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="sender_id harus nomor client tertaut (digit saja)",
+        )
 
     # Lempar ke background task
     background_tasks.add_task(process_chat_reply, payload)

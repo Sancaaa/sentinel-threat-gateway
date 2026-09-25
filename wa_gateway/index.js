@@ -1078,9 +1078,121 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
     // berbahaya hanyalah pesan bot yang memuat URL, karena teks alert SENTINEL
     // selalu memuat URL yang dianalisis.
     //
-    // Pesan bot TANPA url tidak mungkin memicu loop: ia langsung jatuh ke
-    // cabang teks, dan cabang itu hanya mengirim ke /webhook/chat (AI
-    // menjawab), bukan membuat alert baru.
+    // ⚠️  KOREKSI — ASUMSI DI ATAS SALAH, dan ini pernah jadi bug nyata.
+    //
+    // Dulu di sini tertulis: "pesan bot TANPA url tidak mungkin memicu loop,
+    // karena cabang teks hanya mengirim ke /webhook/chat, bukan membuat alert
+    // baru." Kalimat itu benar soal ALERT, tapi keliru soal CHAT.
+    //
+    // Balasan konsultasi bot memang tidak memuat URL — jadi ia lolos Gerbang 1,
+    // lolos juga Gerbang 2 (id-nya selalu baru), lalu diproses /webhook/chat,
+    // AI menjawab lagi, balasan itu masuk lagi sebagai isFromMe, dan seterusnya:
+    //
+    //   bot balas -> balasan itu isFromMe -> diproses -> bot balas lagi -> ...
+    //
+    // Hasilnya persis yang terlihat di chat: bot mengobrol dengan dirinya
+    // sendiri ("Sepertinya ada pantulan pesan berulang..."), sampai rate limit
+    // chat_guard yang menahannya. Rate limit hanya MENGHAMBAT, tidak memutus.
+    //
+    // Karena itu pemutusnya ada di cabang teks bawah: hanya !isFromMe yang
+    // boleh masuk ke /webhook/chat. Jangan dilonggarkan lagi.
+    //
+    // ============================================================
+    // GERBANG 0 — HANYA CHAT DENGAN BOT. INI YANG PALING PENTING.
+    // ============================================================
+    //
+    // Bug nyata yang diperbaiki di sini, dan ini yang paling parah dari semua
+    // yang pernah ada di berkas ini:
+    //
+    // Bot ini sebelumnya meneruskan SETIAP pesan yang masuk ke nomornya, dari
+    // siapa pun, ke Sentinel Core. Akibatnya percakapan PRIBADI client dengan
+    // orang lain ikut diproses — pesan temannya DAN pesan client sendiri,
+    // semuanya dilabeli nomor client. Core memanggil LLM dengan teks itu, bot
+    // membalas ke chat pribadi tersebut, dan lawan bicaranya melihat balasan
+    // yang seolah-olah datang dari client.
+    //
+    // Bukti dari log server:
+    //   [Chat] Memproses balasan dari 6281236405859: "Harus meluangkan waktu untuk nlp ni..."
+    //   [Chat] Memproses balasan dari 6281236405859: "oalah..."
+    //
+    // Nomor client = benefactor (pemilik nomor yang menautkan bot). Hanya
+    // balasan dari benefactor yang boleh dilayani. Teks di luar itu BUKAN
+    // urusan bot, sekalipun tampak seperti percakapan wajar.
+    const selfJidAwal = jidNormalizedUser(sock.user.id);
+
+    // Chat dengan nomor bot sendiri: di HP muncul sebagai "Message yourself",
+    // di protokol berstatus isFromMe. Hubungi lewat nomor bot -> ini sah.
+    //
+    // Disamakan lewat ANGKA, bukan string JID: logger/Baileys bisa memakai
+    // bentuk yang berbeda (`@lid` vs `@s.whatsapp.net`) untuk orang yang sama,
+    // dan perbandingan string mentah akan menolak chat yang sah.
+    const angkaBot = (sock.user.id || "").split(":")[0].split("@")[0];
+    const chatDenganBot = (sender_id || "").split(":")[0].split("@")[0] === angkaBot;
+
+    // Chat pribadi: hanya jika LAWAN BICARA-nya adalah pemilik nomor yang
+    // tertaut. "Benefactor" = nomor yang menautkan perangkat ini.
+    //
+    // Kenapa sender_id / participant menerima DUA bentuk: WhatsApp memigrasi
+    // sebagian akun ke LID (`<id>@lid`) alih-alih nomor telepon. Jadi nomor
+    // client bisa muncul sebagai `6281236405859`, `6281236405859@s.whatsapp.net`,
+    // atau `136747530891451@lid`. Ketiganya harus dikenali sebagai satu orang.
+    const jidLawan = msg.key.participant || sender_id;
+    const angkaLawan = (jidLawan || "").split("@")[0].split(":")[0];
+
+    // ⚠️  JANGAN tambahkan syarat "angkaLawan === sessionKey" di sini.
+    //
+    // `sessionKey` adalah kunci SESI, bukan verifikasi identitas. Pada bot
+    // utama ia berisi literal "gateway" (lihat createSession(GATEWAY_KEY, true)),
+    // dan pada sesi client ia berisi nomor itu sendiri — sehingga syarat itu
+    // TIDAK PERNAH memblokir siapa pun, hanya menambah satu jalan lolos.
+    // Uji sempat membuktikan bahayanya: nomor yang kebetulan sama dengan
+    // sessionKey ikut LOLOS walau ia bukan client tertaut.
+    //
+    // Yang menentukan keanggotaan hanyalah daftar client tertaut.
+    const cocokNomorClient = activeUsers.some((u) => {
+      const angkaU = String(u).replace(/\D/g, "");
+      return angkaU && (angkaLawan === angkaU || jidLawan.includes(angkaU));
+    });
+
+    // Grup SELALU ditolak. Bot tidak pernah jadi anggota grup, dan kalau ia
+    // sampai menerima pesan grup, membalasnya berarti bicara di depan banyak
+    // orang — persis kesalahan yang sedang kita tutup.
+    const dariGrup = sender_id.endsWith("@g.us");
+
+    // Pesan yang dikirim DARI nomor bot ke nomor lain (bukan self-chat).
+    // Ini adalah balasan bot sendiri, atau pesan yang dikirim client dari
+    // perangkat lain. Keduanya bukan konsultasi masuk.
+    const keluarKeOrangLain = isFromMe === true && !chatDenganBot;
+
+    // Self-chat (`chatDenganBot`) LOLOS lebih dulu.
+    //
+    // Tanpa pengecualian ini, self-chat SELALU tertolak: lawan bicaranya
+    // adalah nomor bot, dan nomor bot tidak pernah ada di activeUsers.
+    // Uji sempat menangkapnya.
+    const bukanChatDenganBot =
+      !chatDenganBot && (dariGrup || keluarKeOrangLain || !cocokNomorClient);
+
+    const alasanTolak = dariGrup
+      ? "pesan grup"
+      : keluarKeOrangLain
+        ? "pesan keluar (isFromMe) ke nomor lain"
+        : !cocokNomorClient
+          ? "lawan bicara bukan nomor client tertaut"
+          : "";
+
+    if (bukanChatDenganBot) {
+      // Diringkas: satu baris per pesan, TANPA isi pesan. Log yang memuat isi
+      // percakapan pribadi hanya memindahkan kebocoran dari LLM ke berkas log.
+      console.log(
+        `[${sessionKey}] ⏭️  Dilewati — ${alasanTolak} ` +
+          `(lawan: ${angkaLawan || "?"}). Bukan chat dengan bot.`,
+      );
+      return;
+    }
+    // ============================================================
+    // Lulus Gerbang 0: ini pasti chat antara client dan bot.
+    // ============================================================
+
     const adaUrl = extractUrls(text).length > 0;
     const adaDokumen = Boolean(
       msg.message.documentMessage || msg.message.documentWithCaptionMessage,
@@ -1217,22 +1329,25 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
       } else if (text.trim()) {
         // [P3] KONSULTASI — user mengobrol balik, mis. "saya kepencet linknya".
         //
-        // Dua jalur masuk yang dilayani (keputusan user):
-        //   1. Dari HP user ke nomor bot            -> !isFromMe
-        //   2. Self-chat (chat ke diri sendiri)      -> isFromMe di selfJid
+        // HANYA pesan MASUK (!isFromMe) yang dilayani. Ini pemutus loop, bukan
+        // sekadar kerapian.
         //
-        // Jalur 1 sengaja ditambahkan: sebelumnya HANYA self-chat yang
-        // dilayani, sehingga user yang balas ke alert tidak pernah dibalas.
-        // Padahal balasan itulah momen paling berguna — user baru saja kena
-        // dan sedang bertanya apa yang harus dilakukan.
+        // Kenapa: balasan bot SELALU berstatus isFromMe. Kalau ia boleh masuk
+        // ke sini, setiap balasan melahirkan balasan berikutnya tanpa henti —
+        // lihat penjelasan panjang di Gerbang 1 atas. Bot akan terlihat
+        // mengobrol dengan dirinya sendiri.
         //
-        // ⚠️  ANTI-LOOP TETAP BERLAKU. Balasan bot sendiri TIDAK PERNAH masuk
-        // ke sini kalau ia memuat URL — blok THREAT DETECTION di atas sudah
-        // menangkapnya lebih dulu (`urls.length > 0`), jadi cabang ini hanya
-        // menerima teks tanpa tautan. Bot tidak akan membalas balasannya
-        // sendiri.
+        // Yang kita lepas: jalur self-chat (user mengobrol ke nomornya
+        // sendiri). Itu jalur yang DIHAPUS, karena secara sinyal ia tidak bisa
+        // dibedakan dari pesan bot sendiri — keduanya isFromMe pada JID yang
+        // sama. Memilih keselamatan loop daripada satu jalur masuk tambahan.
+        //
+        // Yang tetap jalan, dan itu yang sebenarnya dibutuhkan: client membalas
+        // ALERT dari HP-nya (chat dengan nomor bot -> !isFromMe). Justru itu
+        // momen paling berguna — user baru kena dan sedang bertanya.
         const selfJid = jidNormalizedUser(sock.user.id);
         const isSelfChat = isFromMe && sender_id === selfJid;
+        const dariBot = isFromMe === true;
 
         // sender_id yang dikirim ke Core adalah TUJUAN BALASAN (Core memakainya
         // di send_alert_to_user), jadi harus nomor client — bukan JID bot
@@ -1241,15 +1356,18 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
         if (activeUsers.length === 1) {
           chatTarget = activeUsers[0];
         } else if (activeUsers.length > 1) {
-          chatTarget =
-            activeUsers.find((u) => u && sender_id.includes(u)) ||
-            (isSelfChat ? null : activeUsers[0]) ||
-            null;
+          chatTarget = activeUsers.find((u) => u && sender_id.includes(u)) || null;
         }
 
-        if (!chatTarget) {
+        if (dariBot) {
+          // Satu baris saja, dan tanpa emoji peringatan — kalau tidak, tiap
+          // balasan konsultasi menghasilkan log tambahan di sini.
+          console.log(
+            `[${sessionKey}] ⏭️  Pesan keluar (isFromMe) dilewati — bukan konsultasi masuk.`,
+          );
+        } else if (!chatTarget) {
           console.warn(
-            `[${sessionKey}] ⚠️  Pesan teks terdeteksi tapi tidak ada client ` +
+            `[${sessionKey}] ⚠️  Pesan teks masuk tapi tidak ada client ` +
               `tertaut — konsultasi dilewati (balasannya tidak akan sampai ` +
               `ke siapa pun).`,
           );
