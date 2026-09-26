@@ -44,6 +44,9 @@ def core(monkeypatch, tmp_path):
     monkeypatch.setattr(dotenv, "load_dotenv", lambda *args, **kwargs: False)
     monkeypatch.setenv("SENTINEL_WEBHOOK_API_KEY", "offline-test-key")
     monkeypatch.setenv("SENTINEL_QUARANTINE_DIR", str(tmp_path / "quarantine"))
+    # Antrean persisten per uji: pekerjaan sisa satu uji tidak boleh
+    # "dipulihkan" di uji lain saat startup TestClient.
+    monkeypatch.setenv("SENTINEL_ANTREAN_DB", str(tmp_path / "antrean.sqlite"))
 
     def reject_network(*args, **kwargs):
         pytest.fail("Network access is forbidden in offline Core tests")

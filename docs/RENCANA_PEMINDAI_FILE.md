@@ -3,7 +3,7 @@
 **Tanggal:** 2026-09-26
 **Branch kerja:** `dev/rama`
 **Penyusun:** Claude (arsitektur + keamanan)
-**Status:** rencana, belum dikerjakan. Butuh jawaban admin server untuk Fase 4 (lihat §8).
+**Status:** ✅ **Fase 0–6 selesai dikerjakan** di `dev/rama` (lihat [§11 Hasil](#11-hasil-pengerjaan)). Kode ClamAV sudah jadi dan sudah diuji terhadap ClamAV sungguhan. Yang tersisa di sisi server: memasang `clamav-daemon` dan mengisi `.env` (lihat §8).
 
 ---
 
@@ -238,11 +238,27 @@ Tolong tanyakan:
 3. Boleh memasang paket sistem? `sudo apt install clamav clamav-daemon` lalu `sudo systemctl enable --now clamav-daemon clamav-freshclam`.
 4. Server boleh mengakses `database.clamav.net` (pembaruan ClamAV) dan `mb-api.abuse.ch` (MalwareBazaar)? Ada firewall untuk koneksi keluar?
 5. Setuju pakai **`ConcurrentDatabaseReload no`** untuk menghemat RAM, dengan konsekuensi pemindaian terjeda beberapa detik saat database diperbarui?
-6. Proses SENTINEL (pm2) berjalan sebagai user apa? User itu perlu akses ke socket `clamd` (biasanya grup `clamav`) dan ke folder `quarantine/`.
-7. (Fase 6) Bersedia menjalankan **Redis** untuk antrean dan cache bersama? Kalau tidak, cache tetap di memori proses.
-8. Untuk MalwareBazaar dibutuhkan **API key gratis** dari abuse.ch. Siapa yang mendaftarkan dan menyimpannya di `.env` server?
+6. Proses SENTINEL (pm2) berjalan sebagai user apa? User itu perlu akses **baca-tulis ke socket `clamd`** (biasanya cukup ditambahkan ke grup `clamav`). Akses clamd ke folder `quarantine/` **tidak** diperlukan: file dikirim lewat socket (`INSTREAM`).
+7. ~~Redis~~ **Tidak diperlukan.** Antrean persisten memakai SQLite (`data/antrean.sqlite`); cukup pastikan folder `data/` bisa ditulis user pm2.
+8. Untuk MalwareBazaar dibutuhkan **API key gratis** dari abuse.ch. Siapa yang mendaftarkan dan menyimpannya di `.env` server (`MALWAREBAZAAR_API_KEY`)?
 
-Kalau RAM tidak cukup untuk ClamAV, Fase 4 bisa diganti dengan **YARA** (lebih ringan, aturannya dipilih sendiri). Cakupannya lebih sempit daripada ClamAV.
+**Konfigurasi yang dibutuhkan setelah clamd terpasang** (sudah diuji dengan ClamAV 1.4.3 sungguhan):
+
+```
+# /etc/clamav/clamd.conf
+StreamMaxLength 40M     # WAJIB: bawaan 25M, gateway mengirim file sampai 32 MB.
+                        # Terbukti: di atas batas ini clamd MEMUTUS koneksi.
+LocalSocket /var/run/clamav/clamd.ctl   # bawaan Ubuntu; SENTINEL mencarinya otomatis
+```
+
+```
+# .env SENTINEL (kosongkan kalau memakai socket bawaan Ubuntu)
+CLAMD_SOCKET=/var/run/clamav/clamd.ctl
+```
+
+Cara memastikan dari server: `echo PING | socat - UNIX-CONNECT:/var/run/clamav/clamd.ctl` harus membalas `PONG`, lalu log Core menampilkan `-> ClamAV: bersih` (bukan `[!] ClamAV tidak memindai`) untuk file yang masuk.
+
+Kalau RAM tidak cukup untuk ClamAV, SENTINEL tetap berjalan: file dilaporkan "tidak dipindai ClamAV" (bukan bersih), dan semua pemeriksa lain (APK, PDF, HTML, arsip, Office, skrip, QR, VirusTotal, MalwareBazaar) tetap aktif.
 
 ---
 
@@ -251,10 +267,10 @@ Kalau RAM tidak cukup untuk ClamAV, Fase 4 bisa diganti dengan **YARA** (lebih r
 | Keputusan | Status |
 |---|---|
 | APK tanpa tanda bahaya tetap mendapat pengingat ringan | ✅ Disetujui pemilik proyek (2026-09-26) |
-| Program/skrip Windows dari chat minimal SUSPICIOUS | Diusulkan, menunggu konfirmasi |
-| Dokumen tidak pernah diunggah ke VirusTotal (hanya program) | Diusulkan, menunggu konfirmasi |
-| ClamAV di server | Menunggu jawaban admin server (§8) |
-| Urutan: Fase 0 → 1 → 2 → 3 → 5, lalu Fase 4 setelah server siap | Diusulkan |
+| Program/skrip Windows dari chat minimal SUSPICIOUS | ✅ Disetujui pemilik proyek (2026-09-26) |
+| Dokumen tidak pernah diunggah ke VirusTotal (hanya program) | ✅ Disetujui pemilik proyek (2026-09-26) |
+| ClamAV di server | Kode ✅ selesai & teruji; pemasangan menunggu admin server (§8) |
+| Urutan pengerjaan | ✅ Fase 0 → 6 semua dikerjakan (Fase 4 tidak perlu menunggu server: diuji dengan clamd lokal + CI) |
 
 ---
 
@@ -271,3 +287,55 @@ Kalau RAM tidak cukup untuk ClamAV, Fase 4 bisa diganti dengan **YARA** (lebih r
 - Dokumen tidak pernah diunggah ke pihak ketiga.
 - File yang tidak bisa diperiksa → dilaporkan "tidak bisa diperiksa", tidak pernah "aman".
 - Semua uji offline hijau di CI, dan kontrol negatif ke kode lama gagal.
+
+**Status:** semua kriteria di atas terpenuhi dan dijaga uji (lihat §11). Kriteria EICAR diuji di CI Linux; di Windows, Defender menghapus EICAR sebelum sempat dipindai, jadi uji lokal memakai penanda uji yang setara.
+
+---
+
+## 11. Hasil pengerjaan
+
+### Commit
+
+| Commit | Fase | Isi |
+|---|---|---|
+| `b2540ff` | 0 | Vonis VirusTotal jujur + alert susulan, jenis file dari isi, lampiran besar dilaporkan, retry LLM, penanda versi, dokumen tidak diunggah |
+| `3b19e1a` | 1 | Cek link paralel, batas link, batas waktu, alert awal CRITICAL, cache + penggabungan pesan identik |
+| `0c7d7ab` | 2 | Pembongkar APK (parser AXML sendiri) + pengingat APK bersih |
+| `b6c8302` | 3 | HTML/SVG, isi aktif PDF (termasuk object stream), arsip rekursif + bom kompresi + sandi dari pesan, Office lanjutan & format lama, skrip |
+| `bfe328f` | 4 | ClamAV (clamd INSTREAM) + MalwareBazaar, diuji dengan clamd sungguhan |
+| `df81a50` | 5 | QR code di gambar |
+| (commit ini) | 6 | Batas analisis bersamaan, antrean persisten SQLite, alat uji beban |
+
+### Pengukuran (server uvicorn sungguhan, latensi jaringan tiruan yang wajar)
+
+| Kasus | Sebelum | Sesudah |
+|---|---|---|
+| PDF 40 link | ± 3,8 menit | ± 40 dtk |
+| PDF 20 link | ± 2 menit | ± 38 dtk |
+| 3 PDF bersamaan | ± 6,4 menit (kode `main`) | ± 38 dtk |
+| APK pencuri OTP | ± 1–1,5 mnt, lalu vonis "bersih" palsu | alert CRITICAL dalam hitungan detik, tanpa Hermes |
+| Lonjakan 10 client (50 permintaan sekaligus), slot 4 | — | 50/50 alert, 23 analisis (penggabungan), p50 127 dtk, p95 205 dtk |
+| Lonjakan 10 client, slot 8 | — | 50/50 alert, p50 67 dtk, p95 109 dtk |
+| Lonjakan 25 client (125 permintaan), slot 8 | — | 125/125 alert, 53 analisis, p50 230 dtk |
+
+Kapasitas kasar: ± `slot × 2` analisis per menit dengan Hermes ± 25 dtk. Lonjakan adalah kasus terburuk (semua pesan tiba di detik yang sama); lalu lintas nyata tersebar. Uji ulang kapan saja: `python scripts/uji_beban.py --client 10 --slot 8`.
+
+### Cara verifikasi
+
+- **Uji mutasi** di setiap fase: tiap perbaikan dikembalikan ke perilaku lama di salinan terpisah, dan harus ada uji yang gagal. Mutasi yang sempat lolos (balasan ERROR clamd, cadangan pembaca QR, batas waktu antre) menjadi uji baru.
+- **Kontrol negatif**: uji gateway dijalankan terhadap commit sebelumnya dan harus gagal pada fitur baru.
+- **ClamAV sungguhan**: 1.4.3 di Windows (lokal) dan Ubuntu (job CI `test-clamav`), dengan database uji `scripts/clamav_uji/`.
+- **APK asli**: parser AXML divalidasi terhadap APK F-Droid (28 izin, 25 activity). Validasi ini juga mengoreksi kalibrasi: izin pasang-aplikasi dan overlay yang berdiri sendiri kini SUSPICIOUS, karena aplikasi sah memakainya.
+
+### Temuan tambahan selama pengerjaan
+
+- **gzip berisi nol** (bom kompresi paling umum) terbaca sebagai "tar kosong yang sah" dan lolos. Sekarang: CRITICAL.
+- **clamd memutus koneksi** untuk file di atas `StreamMaxLength`, bukan membalas pesan. Sekarang dilaporkan jelas sebagai "tidak dipindai".
+- **VBScript** memanggil `.Run` tanpa kurung, sehingga pola awal melewatkannya.
+- **Crash Hermes** dulu berarti tidak ada alert sama sekali. Sekarang ringkasan pemindai tetap dikirim.
+
+### Batas yang tetap berlaku
+
+- Analisis statis tidak menangkap malware yang dienkripsi (packer) atau yang mengunduh kode jahatnya setelah terinstal. Packer yang dikenal dilaporkan sebagai SUSPICIOUS.
+- Cek ulang hasil VirusTotal (alert susulan) dijadwalkan di memori; jadwal itu hilang kalau Core restart dalam 8 menit setelah unggah.
+- Arsip RAR dan 7z hanya dibongkar isinya kalau `rarfile`+`unrar` / `py7zr` terpasang (opsional). Tanpa itu, sinyal lama (nama isi, terkunci sandi) tetap berlaku.

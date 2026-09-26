@@ -8,12 +8,14 @@ import requests
 from dotenv import load_dotenv
 load_dotenv()
 
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, BackgroundTasks, Request, HTTPException, Header
 from typing import Optional
 from pydantic import BaseModel, field_validator
 from typing import List
 
 from scripts.vt_client import get_analysis_vt
+from scripts.antrean import Antrean
 from scripts.file_scanner import (pindai_file, tingkat_terparah, sha256_file,
                                   temuan as _temuan, URUTAN_TINGKAT as URUTAN_TINGKAT_FILE)
 from scripts import file_type as _file_type
@@ -28,10 +30,18 @@ from scripts import chat_guard
 # ⚠️  NAIKKAN setiap perubahan perilaku pipeline. Nilai lama
 # ("agent-2026-09-23") sempat dipakai dua versi berbeda, sehingga dari log
 # server tidak bisa dipastikan versi mana yang berjalan.
-_KODE_VERSI = "pemindai-file-2026-09-26"
+_KODE_VERSI = "pemindai-file-2026-09-26b"
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="SENTINEL Core Pipeline")
+
+@asynccontextmanager
+async def _lifespan(_app):
+    # Pekerjaan yang tertinggal saat Core mati/restart dijalankan ulang.
+    _pulihkan_antrean()
+    yield
+
+
+app = FastAPI(title="SENTINEL Core Pipeline", lifespan=_lifespan)
 
 # [C2 FIX] Webhook API Key — diambil dari environment variable.
 # Harus diset di .env, akan menolak semua request jika tidak diset.
@@ -48,6 +58,26 @@ QUARANTINE_DIR = os.path.abspath(os.path.join(
     PROJECT_ROOT, os.getenv("SENTINEL_QUARANTINE_DIR", "./quarantine")
 ))
 os.makedirs(QUARANTINE_DIR, exist_ok=True)
+
+# Antrean persisten (Fase 6): pekerjaan analisis bertahan dari restart Core.
+# Path relatif dihitung dari root proyek, sama seperti karantina.
+ANTREAN_DB = os.path.abspath(os.path.join(
+    PROJECT_ROOT, os.getenv("SENTINEL_ANTREAN_DB", "./data/antrean.sqlite")))
+UMUR_MAKS_ANTREAN_DETIK = 24 * 3600
+_ANTREAN_INSTANS = None
+_KUNCI_ANTREAN = threading.Lock()
+
+
+def _antrean() -> Antrean:
+    """
+    Dibuat saat PERTAMA dipakai, bukan saat impor: mengimpor main.py (uji,
+    skrip verifikasi) tidak boleh membuat berkas database di folder proyek.
+    """
+    global _ANTREAN_INSTANS
+    with _KUNCI_ANTREAN:
+        if _ANTREAN_INSTANS is None:
+            _ANTREAN_INSTANS = Antrean(ANTREAN_DB)
+        return _ANTREAN_INSTANS
 
 # [P3] In-memory chat session storage untuk percakapan interaktif.
 # Format: { "sender_id": [ {"role": "assistant", "content": "..."}, {"role": "user", "content": "..."}, ... ] }
@@ -428,6 +458,12 @@ BATAS_TAHAP_URL_DETIK = 30
 BATAS_HERMES_DETIK = 60
 BATAS_PIPELINE_DETIK = 90
 
+# K7: analisis yang boleh berjalan BERSAMAAN. Sisanya antre. Nilai bawaan 4:
+# cukup untuk beberapa pesan sekaligus tanpa menembak kuota VirusTotal gratis
+# (4/menit) dan LLM secara serentak. Naikkan kalau kuota/server lebih besar.
+MAKS_ANALISIS = int(os.getenv("SENTINEL_MAKS_ANALISIS", "4"))
+_SLOT_ANALISIS = threading.BoundedSemaphore(MAKS_ANALISIS)
+
 TTL_CACHE_FILE = 24 * 3600  # hasil pindai isi file per SHA-256
 TTL_CACHE_URL = 3600        # hasil cek satu URL
 TTL_CACHE_HASIL = 3600      # alert akhir untuk pesan yang identik
@@ -784,10 +820,13 @@ def process_threat_pipeline(
     original_message: str = None,
     msg_id: str = None,
     lampiran_dilewati: dict = None,
+    id_antrean: int = None,
 ):
     # Starlette menjalankan fungsi sinkron ini di threadpool.
     log_context = f"msg_id={msg_id!r}"
     cleanup_path = None
+    if id_antrean is not None:
+        _antrean().mulai(id_antrean)
     try:
         print(f"\n[Pipeline Start] {log_context} Memproses pesan dari {sender_id}")
         if file_path:
@@ -828,7 +867,9 @@ def process_threat_pipeline(
                 _SEDANG_DIANALISIS[kunci_hasil] = penanda
         if not pemilik_analisis:
             print(f"[Pipeline] {log_context} Pesan identik sedang dianalisis — menunggu hasilnya.")
-            penanda.wait(timeout=max(1.0, sisa_waktu()))
+            # Pemilik analisis bisa sedang antre slot (K7), jadi tunggu lebih
+            # lama dari batas satu analisis sebelum menyerah dan menganalisis sendiri.
+            penanda.wait(timeout=BATAS_PIPELINE_DETIK * 3)
         try:
             tersimpan = _CACHE_HASIL.ambil(kunci_hasil)
             if tersimpan is not None:
@@ -838,10 +879,21 @@ def process_threat_pipeline(
                     _jadwalkan_cek_vt(tersimpan["vt_tertunda"], file_path, sender_id,
                                       platform, msg_id)
             else:
-                risk, ai_warning = _analisis_pesan(
-                    scan_report, log_context, t_mulai, sisa_waktu, urls_pesan, sha_file,
-                    file_path, lampiran_dilewati, sender_id, platform, original_sender,
-                    original_message, msg_id, kunci_hasil)
+                # K7: batas analisis bersamaan. Saat ramai, analisis ANTRE di sini
+                # alih-alih menembakkan puluhan panggilan LLM/VirusTotal sekaligus
+                # (kuota VT gratis: 4/menit). Batas waktu 90 dtk baru dihitung
+                # setelah dapat giliran — waktu antre tidak memotong jatah Hermes.
+                t_antre = time.monotonic()
+                with _SLOT_ANALISIS:
+                    tunggu = time.monotonic() - t_antre
+                    if tunggu >= 1:
+                        print(f"[Pipeline] {log_context} [durasi] antre slot analisis: "
+                              f"{int(tunggu * 1000)} ms")
+                    t_mulai = time.monotonic()
+                    risk, ai_warning = _analisis_pesan(
+                        scan_report, log_context, t_mulai, sisa_waktu, urls_pesan, sha_file,
+                        file_path, lampiran_dilewati, sender_id, platform, original_sender,
+                        original_message, msg_id, kunci_hasil)
         finally:
             if pemilik_analisis:
                 with _KUNCI_ANALISIS:
@@ -877,6 +929,14 @@ def process_threat_pipeline(
         print(f"[Pipeline Error] {log_context} jenis={type(e).__name__}\n"
               f"{''.join(traceback.format_tb(e.__traceback__))}")
     finally:
+        # Selesai (berhasil ATAU gagal dengan exception) -> keluar dari antrean.
+        # Hanya kematian proses (deploy/crash) yang meninggalkannya di sana.
+        if id_antrean is not None:
+            try:
+                _antrean().selesai(id_antrean)
+            except Exception as e:
+                logger.warning("Gagal menandai antrean selesai (msg_id=%r, jenis=%s)",
+                               msg_id, type(e).__name__)
         if cleanup_path:
             try:
                 # Jangan hapus jika path keluar dari karantina setelah analisis
@@ -918,18 +978,54 @@ async def ingest_message(
     if payload.file_path:
         validated_file_path = validate_file_path(payload.file_path)
 
-    background_tasks.add_task(
-        process_threat_pipeline,
-        payload.sender_id,
-        payload.platform,
-        validated_file_path,
-        payload.urls,
-        payload.original_sender,
-        payload.original_message,
-        payload.msg_id,
-        payload.lampiran_dilewati,
-    )
+    # Dicatat ke antrean persisten SEBELUM dianalisis: kalau Core mati di tengah
+    # jalan, pekerjaan ini dijalankan ulang saat Core menyala (_pulihkan_antrean).
+    data_kerja = {
+        "sender_id": payload.sender_id, "platform": payload.platform,
+        "file_path": validated_file_path, "urls": payload.urls,
+        "original_sender": payload.original_sender,
+        "original_message": payload.original_message,
+        "msg_id": payload.msg_id, "lampiran_dilewati": payload.lampiran_dilewati,
+    }
+    id_antrean = _antrean().tambah(data_kerja)
+    background_tasks.add_task(_jalankan_pekerjaan, id_antrean, data_kerja)
     return {"status": "ok"}
+
+
+def _jalankan_pekerjaan(id_antrean: int, d: dict) -> None:
+    process_threat_pipeline(
+        d["sender_id"], d["platform"], d.get("file_path"), d.get("urls") or [],
+        d.get("original_sender"), d.get("original_message"), d.get("msg_id"),
+        d.get("lampiran_dilewati"), id_antrean=id_antrean)
+
+
+def _pulihkan_antrean() -> None:
+    """
+    Jalankan ulang pekerjaan yang tertinggal (Core mati/restart di tengah
+    analisis). Berjalan di thread latar supaya startup tidak tertahan.
+    """
+    try:
+        tertunda = _antrean().tertunda(UMUR_MAKS_ANTREAN_DETIK)
+    except Exception as e:
+        print(f"[Antrean] ⚠️ Tidak bisa membaca antrean ({type(e).__name__}).")
+        return
+    if not tertunda:
+        return
+    print(f"[Antrean] {len(tertunda)} pekerjaan tertinggal dari sesi sebelumnya — dijalankan ulang.")
+
+    def jalankan():
+        for id_, d in tertunda:
+            fp = d.get("file_path")
+            if fp and not os.path.isfile(fp):
+                # Berkas sudah hilang: link di pesan tetap dianalisis, dan
+                # hilangnya lampiran dilaporkan (bukan dianggap aman).
+                d["file_path"] = None
+                d["lampiran_dilewati"] = d.get("lampiran_dilewati") or {
+                    "nama": os.path.basename(fp).split("_", 2)[-1], "ukuran_byte": 0,
+                    "alasan": "berkas hilang saat Core dijalankan ulang"}
+            _jalankan_pekerjaan(id_, d)
+
+    threading.Thread(target=jalankan, name="pulihkan-antrean", daemon=True).start()
 
 
 # ---------- [P3] Chat Interaktif ----------

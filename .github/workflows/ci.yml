@@ -125,6 +125,11 @@ jobs:
       - name: Uji pembaca QR di gambar
         run: python -m pytest scripts/test_qr.py -q
 
+      # Batas analisis bersamaan (K7) dan antrean persisten: pekerjaan yang
+      # tertinggal saat Core mati dijalankan ulang; poison job tidak diulang.
+      - name: Uji skala & antrean persisten
+        run: python -m pytest scripts/test_skala.py -q
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22"

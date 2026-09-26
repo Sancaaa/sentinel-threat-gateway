@@ -82,3 +82,6 @@ auth_info_baileys_*/
 tele_active_users.json
 wa_active_users.json
 quarantine/
+
+# Antrean persisten Core (SQLite, berisi isi pesan yang sedang dianalisis)
+data/
