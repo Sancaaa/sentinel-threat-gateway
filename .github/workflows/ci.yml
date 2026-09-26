@@ -110,6 +110,12 @@ jobs:
       - name: Uji pembongkar APK
         run: python -m pytest scripts/test_apk_inspector.py -q
 
+      # HTML login palsu, isi aktif PDF (termasuk di object stream), arsip
+      # rekursif + bom kompresi + sandi dari pesan, Office (template jarak
+      # jauh, DDE, objek tersisip, makro format lama), skrip berbahaya.
+      - name: Uji isi HTML, PDF, arsip, Office, skrip
+        run: python -m pytest scripts/test_konten_file.py -q
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22"

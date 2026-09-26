@@ -193,7 +193,7 @@ def _url_dari_rels(isi: bytes) -> List[str]:
     return keluar
 
 
-def periksa_office(path: str) -> Dict[str, Any]:
+def periksa_office(path: str, ext_paksa: str = None) -> Dict[str, Any]:
     """
     Baca dokumen Office TANPA mengekstraknya ke disk.
 
@@ -208,7 +208,9 @@ def periksa_office(path: str) -> Dict[str, Any]:
     TIDAK PERNAH melempar.
     """
     nama = os.path.basename(path or "")
-    ext = ekstensi(nama)
+    # `ext_paksa` dipakai pemanggil yang sudah mengenali jenis dari ISI file
+    # (nama dikendalikan pengirim, jadi bisa palsu atau kosong).
+    ext = ext_paksa or ekstensi(nama)
 
     if ext in OFFICE_LEGACY:
         # Format lama (.doc/.xls/.ppt) bukan ZIP — ia format biner OLE yang
