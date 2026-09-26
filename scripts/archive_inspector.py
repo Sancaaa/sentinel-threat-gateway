@@ -46,6 +46,15 @@ from typing import Any, Dict, List
 # Total ukuran hasil ekstrak. Zip bomb kecil (42 KB -> 4 GB) sudah umum.
 BATAS_TOTAL_BYTE = 50 * 1024 * 1024      # 50 MB
 
+# Ukuran arsip yang boleh DIBACA daftar isinya (bukan diekstrak). Sedikit di
+# atas batas unduh gateway (150 MB) supaya semua yang diunduh bisa diperiksa.
+BATAS_BERKAS_ARSIP = 160 * 1024 * 1024
+
+
+def _sebagai_berkas(data):
+    """Terima bytes (pemanggil lama/uji) ATAU berkas yang sudah dibuka."""
+    return io.BytesIO(data) if isinstance(data, (bytes, bytearray)) else data
+
 # Ukuran satu entri. Satu file besar di dalam arsip kecil tetap mencurigakan.
 BATAS_ENTRI_BYTE = 20 * 1024 * 1024      # 20 MB
 
@@ -126,7 +135,7 @@ def _periksa_zip(data: bytes) -> Dict[str, Any]:
     """Baca daftar isi ZIP tanpa mengekstrak ke disk."""
     hasil: Dict[str, Any] = {"entri": [], "ditolak": [], "terenkripsi": False}
 
-    with zipfile.ZipFile(io.BytesIO(data)) as z:
+    with zipfile.ZipFile(_sebagai_berkas(data)) as z:
         infos = z.infolist()
 
         if len(infos) > BATAS_ENTRI:
@@ -234,7 +243,7 @@ def _periksa_rar(data: bytes) -> Dict[str, Any]:
 
     hasil: Dict[str, Any] = {"entri": [], "ditolak": [], "terenkripsi": False}
     try:
-        with rarfile.RarFile(io.BytesIO(data)) as r:
+        with rarfile.RarFile(_sebagai_berkas(data)) as r:
             infos = r.infolist()
             if len(infos) > BATAS_ENTRI:
                 infos = infos[:BATAS_ENTRI]
@@ -269,7 +278,7 @@ def _periksa_tar(data: bytes) -> Dict[str, Any]:
     """Baca daftar isi TAR. Murni stdlib, tidak butuh tool luar."""
     hasil: Dict[str, Any] = {"entri": [], "ditolak": [], "terenkripsi": False, "ok": True}
     try:
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as t:
+        with tarfile.open(fileobj=_sebagai_berkas(data), mode="r:*") as t:
             anggota = t.getmembers()
             if len(anggota) > BATAS_ENTRI:
                 anggota = anggota[:BATAS_ENTRI]
@@ -328,28 +337,33 @@ def periksa_arsip(path: str, jenis: str = None) -> Dict[str, Any]:
         return {"ok": False, "error": f"bukan arsip yang didukung: {ext or '(tanpa ekstensi)'}"}
 
     try:
-        with open(path, "rb") as f:
-            data = f.read(BATAS_TOTAL_BYTE + 1)
+        ukuran_arsip = os.path.getsize(path)
     except Exception as e:
         return {"ok": False, "error": f"tidak bisa membaca berkas: {type(e).__name__}"}
 
-    # Arsipnya sendiri lebih besar dari batas: jangan dibuka sama sekali.
-    if len(data) > BATAS_TOTAL_BYTE:
+    # Arsipnya sendiri lebih besar dari batas BACA: jangan dibuka sama sekali.
+    #
+    # ⚠️  Dulu batas ini = BATAS_TOTAL_BYTE (50 MB, batas EKSTRAKSI), dan seluruh
+    # arsip dibaca ke memori. Sejak gateway mengunduh sampai 150 MB, arsip 60 MB
+    # akan jadi "tidak bisa dibuka". Daftar isi dibaca langsung dari berkas
+    # (tanpa menampungnya di memori); batas ekstraksi TIDAK berubah.
+    if ukuran_arsip > BATAS_BERKAS_ARSIP:
         return {
             "ok": False,
-            "error": f"arsip lebih besar dari {BATAS_TOTAL_BYTE // (1024*1024)} MB — tidak dibuka",
+            "error": f"arsip lebih besar dari {BATAS_BERKAS_ARSIP // (1024*1024)} MB — tidak dibuka",
         }
 
     try:
-        if ext in (".zip",):
-            hasil = _periksa_zip(data)
-            hasil["ok"] = True
-        elif ext == ".rar":
-            hasil = _periksa_rar(data)
-        elif ext in (".7z",):
-            return _periksa_7z(data)
-        else:  # .tar .gz .tgz
-            hasil = _periksa_tar(data)
+        with open(path, "rb") as data:
+            if ext in (".zip",):
+                hasil = _periksa_zip(data)
+                hasil["ok"] = True
+            elif ext == ".rar":
+                hasil = _periksa_rar(data)
+            elif ext in (".7z",):
+                return _periksa_7z(data)
+            else:  # .tar .gz .tgz
+                hasil = _periksa_tar(data)
     except zipfile.BadZipFile:
         return {"ok": False, "error": "berkas ZIP rusak atau bukan ZIP"}
     except Exception as e:
@@ -368,7 +382,7 @@ def _periksa_7z(data: bytes) -> Dict[str, Any]:
 
     hasil: Dict[str, Any] = {"entri": [], "ditolak": [], "terenkripsi": False}
     try:
-        with py7zr.SevenZipFile(io.BytesIO(data), mode="r") as z:
+        with py7zr.SevenZipFile(_sebagai_berkas(data), mode="r") as z:
             daftar = z.list()[:BATAS_ENTRI]
             for info in daftar:
                 if info.is_directory:

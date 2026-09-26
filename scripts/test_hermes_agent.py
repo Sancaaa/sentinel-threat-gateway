@@ -225,8 +225,11 @@ def test_henti_di_max_steps():
     assert result["status"] == "SAFE"
     assert result["fell_back"] is False
     assert result["trace"][-1]["action"] == "forced_final"
-    # Kesimpulan yang dipaksa harus sampai ke user, bukan hilang.
-    assert "STATUS: SAFE" in result["alert"]
+    # Kesimpulan yang dipaksa harus sampai ke user, bukan hilang — tapi baris
+    # teknis `STATUS:` tidak ikut (dibersihkan sejak 2026-09-26; status tetap
+    # terbaca, lihat assert result["status"] di atas).
+    assert "Penyelidikan dihentikan." in result["alert"]
+    assert "STATUS:" not in result["alert"]
     print(f"  [ok] berhenti di batas, panggilan LLM = {len(rec.calls)} (3 tool + 1 dipaksa)")
 
 
