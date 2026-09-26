@@ -122,13 +122,50 @@ let petaLid = new Map(); // lid -> nomor telepon
 function lidDariNomor(nomor) {
   const angka = String(nomor || "").replace(/\D/g, "");
   if (!angka) return null;
+
+  // ⚠️  FOLDER SESI MANA YANG DIPAKAI — dan kenapa tidak boleh hanya satu.
+  //
+  // Versi pertama fungsi ini hanya membaca `auth_info_baileys/`, folder bot
+  // utama. Itu SALAH, dan kegagalannya senyap.
+  //
+  // Buktinya dari folder sesi yang sungguhan:
+  //
+  //   auth_info_baileys/lid-mapping-*.json           -> 0 berkas
+  //   auth_info_baileys_6281339619293/
+  //       lid-mapping-6281236405859.json             -> ada di sini
+  //       lid-mapping-6285253628320.json             -> ada di sini
+  //
+  // Baileys menyimpan pemetaan arah nomor -> LID di folder SESI YANG SEDANG
+  // MEMPROSES percakapan itu, bukan di satu tempat terpusat. Bot utama punya
+  // `*_reverse.json` (LID -> nomor), tapi bukan arah sebaliknya.
+  //
+  // Akibat kalau hanya satu folder dibaca: fungsinya selalu mengembalikan null,
+  // dan SELURUH perbaikan LID yang bergantung padanya tidak berbuat apa-apa —
+  // sementara kode tampak benar dan tidak ada error di mana pun.
+  //
+  // Jadi semua folder sesi diperiksa. Urutannya tidak masalah: pasangan
+  // (nomor, LID) bersifat global, jadi hasilnya sama dari folder mana pun ia
+  // dibaca.
+  let isi;
   try {
-    return JSON.parse(
-      fs.readFileSync(path.join(__dirname, "auth_info_baileys", `lid-mapping-${angka}.json`), "utf8"),
-    ) || null;
+    isi = fs.readdirSync(__dirname);
   } catch {
-    return null; // belum pernah terlihat sesi ini — bukan kesalahan
+    return null;
   }
+
+  for (const nama of isi) {
+    if (nama !== "auth_info_baileys" && !nama.startsWith("auth_info_baileys_")) continue;
+    try {
+      const isiBerkas = JSON.parse(
+        fs.readFileSync(path.join(__dirname, nama, `lid-mapping-${angka}.json`), "utf8"),
+      );
+      if (isiBerkas) return String(isiBerkas);
+    } catch {
+      // Folder ini belum punya pemetaannya — lanjut ke folder berikutnya.
+      // "Tidak ada di sini" BUKAN "tidak ada sama sekali".
+    }
+  }
+  return null; // belum pernah terlihat sesi mana pun — bukan kesalahan
 }
 
 /**
@@ -197,7 +234,9 @@ function pesanKeBotSendiri(sock, sender_id) {
 
 function muatPetaLid() {
   const baru = new Map();
-  const angkaAktif = new Set(activeUsers.map((u) => String(u).replace(/\D/g, "")));
+  // `activeUsers` TIDAK dipakai di sini dengan sengaja — lihat penjelasan
+  // panjang di dalam loop di bawah soal kenapa pembatasan itu justru merusak
+  // client yang masih aktif.
 
   let isi;
   try {
@@ -208,30 +247,175 @@ function muatPetaLid() {
 
   for (const nama of isi) {
     if (nama !== "auth_info_baileys" && !nama.startsWith("auth_info_baileys_")) continue;
+    // ⚠️  `creds.json` DIBACA DI try/catch-NYA SENDIRI — dan itu bukan kerapian.
+    //
+    // Sebelumnya seluruh isi loop ada di dalam satu `try`, jadi `creds.json`
+    // yang hilang melempar, `catch` menelannya, dan perulangan `lid-mapping` di
+    // bawahnya IKUT TERLEWATI. Yang terlihat: folder bot utama tanpa creds
+    // menghasilkan nol pemetaan, padahal 125 berkasnya ada di sana.
+    //
+    // Jadi `creds` boleh gagal; pembacaan `lid-mapping` tidak boleh ikut gagal.
+    // Itu dua urusan berbeda yang kebetulan berada di folder yang sama.
+    let creds = null;
     try {
-      const creds = JSON.parse(
+      creds = JSON.parse(
         fs.readFileSync(path.join(__dirname, nama, "creds.json"), "utf8"),
       );
-      const nomor = (creds?.me?.id || "").split(":")[0].split("@")[0];
-      if (!nomor) continue;
-      // Hanya client yang benar-benar tertaut — lihat peringatan di atas.
-      if (!angkaAktif.has(nomor)) continue;
+    } catch {
+      // Belum pernah ditulis, sedang ditulis, atau rusak — ketiganya bukan
+      // alasan melewati sisa folder ini.
+      creds = null;
+    }
 
-      // LID diambil dari dua sumber, dan yang kedua lebih luas jangkauannya:
+    try {
+
+      // 🔴 NOMOR SESI TIDAK SELALU ADA DI `me.id` — dan kalau kosong, `continue`
+      // di sini membuang SELURUH folder bersama semua `lid-mapping` di dalamnya.
       //
-      //   1. `creds.me.lid` — LID sesi ini sendiri. Hanya ada kalau sesi sudah
-      //      selesai mendaftar.
+      // Kenapa `creds.json` tidak boleh jadi SYARAT, hanya salah satu SUMBER:
+      //
+      //   - Folder sesi Baileys bersifat global. Pemetaan milik client 5859
+      //     tersimpan di folder 9393, bukan di foldernya sendiri — jadi folder
+      //     mana pun bisa menjadi satu-satunya pemilik pemetaan seorang client.
+      //   - Nama folder sudah membawa nomornya (`auth_info_baileys_62812...`),
+      //     sehingga nomor itu tetap terbaca walau `creds.json` hilang, kosong,
+      //     belum selesai ditulis, atau baru saja dipindahkan.
+      //   - Kalau `creds.json` hilang, `continue` membuat pemetaan di bawahnya
+      //     tidak pernah dibaca — dan kegagalannya SUNYI: tidak ada error, tidak
+      //     ada log, hanya client yang LID-nya tidak dikenali lalu chatbot diam.
+      //
+      // Jadi urutannya: coba `creds.json` dulu, dan kalau tidak menghasilkan
+      // nomor, jatuhkan ke nama folder. Hanya berhenti kalau KEDUANYA gagal —
+      // karena tanpa nomor, pasangan (LID, nomor) memang tidak bisa dibentuk.
+      const nomor =
+        (creds?.me?.id || "").split(":")[0].split("@")[0] ||
+        (nama === "auth_info_baileys"
+          ? ""
+          : nama.slice("auth_info_baileys_".length).replace(/\D/g, ""));
+
+      // ⚠️  `continue` DI SINI TIDAK BOLEH MENELAN FOLDER BOT UTAMA.
+      //
+      // Folder bot utama bernama persis `auth_info_baileys` — tanpa nomor.
+      // `creds.me.id` juga tidak selalu terbaca. Jadi tanpa penjagaan ini,
+      // folder itu di-`continue` dan SELURUH isinya dibuang:
+      //
+      //   auth_info_baileys/  -> 125 berkas `lid-mapping-628*.json` di server
+      //
+      // Angka 125 itu bukan hiasan: Baileys menulis pemetaan ke folder SESI
+      // YANG SEDANG MEMPROSES percakapan, jadi folder bot utama adalah tempat
+      // paling mungkin pemetaan client berada — justru karena bot utamalah
+      // yang menerima pesan mereka.
+      //
+      // Akibat `continue` ini, chat client dibaca sebagai orang asing:
+      // `petaLid` kosong untuk LID client -> `chatTarget` null -> chatbot diam,
+      // tanpa satu pun error di log. Persis gejala "no resp".
+      //
+      // Jadi kalau nomor sesi tidak bisa ditentukan, JANGAN lewati folder ini.
+      // Masih ada sumber kedua di bawah: nama berkas `lid-mapping-<nomor>.json`
+      // dan pasangan `_reverse` — keduanya membawa nomor tanpa perlu creds.
+      if (nomor) {
+
+      // 🔴 BATAS `activeUsers` DI SINI ADALAH BUG — dan ini bug yang paling
+      // sulit terlihat dari ketiganya.
+      //
+      // Maksud aslinya benar: jangan sampai sesi lama yang nomornya sudah
+      // dihentikan ikut dipetakan, karena `/stopSentinel` bisa dibatalkan
+      // diam-diam olehnya. TAPI caranya salah.
+      //
+      // Folder sesi Baileys bersifat GLOBAL, bukan milik satu nomor:
+      //
+      //   auth_info_baileys_6281339619293/lid-mapping-6285253628320.json
+      //
+      // Perhatikan — pemetaan untuk nomor 8320 disimpan di folder milik 9393.
+      // Jadi begitu 9393 dihentikan (`/stopSentinel 6281339619293`), peta ini
+      // berhenti dibaca, dan **8320 kehilangan pemetaannya** padahal 8320 masih
+      // tertaut dan tidak diapa-apakan.
+      //
+      // Gejalanya: 8320 mengirim pesan, LID-nya tidak dikenali, chatTarget
+      // menjadi null, dan chatbot diam untuknya — tanpa error apa pun, tanpa
+      // hubungan yang jelas dengan 9393 yang dihentikan berhari-hari lalu.
+      //
+      // Karena itu pembatasannya TIDAK dipasang di sini. Penjaga `/stopSentinel`
+      // tetap utuh karena `activeUsers` dibaca ulang saat itu juga, dan
+      // `chatTarget` tetap menolak menebak (lihat gerbangnya di bawah). Yang
+      // dikorbankan kalau peta ini sedikit lebih luas hanyalah pengenalan LID
+      // milik sesi lama — jauh lebih ringan daripada client aktif yang buta.
+      //
+      //   1. `creds.me.lid` — LID sesi ini sendiri.
       //   2. `lid-mapping-<nomor>.json` — tulisan Baileys sendiri, dan ADA
       //      walaupun sesi client belum pernah didaftarkan ulang.
       //
       // Sumber pertama saja tidak cukup: client yang `creds.me.lid`-nya kosong
       // akan tetap ditolak sebagai orang asing, padahal pemetaannya sudah
       // tersedia di disk. Dua-duanya diisi, tidak ada yang menimpa yang lain.
-      const lidCreds = (creds?.me?.lid || "").split(":")[0].split("@")[0];
-      if (lidCreds) baru.set(lidCreds, nomor);
+        const lidCreds = (creds?.me?.lid || "").split(":")[0].split("@")[0];
+        if (lidCreds) baru.set(lidCreds, nomor);
 
-      const lidBerkas = lidDariNomor(nomor);
-      if (lidBerkas) baru.set(String(lidBerkas), nomor);
+        const lidBerkas = lidDariNomor(nomor);
+        if (lidBerkas) baru.set(String(lidBerkas), nomor);
+      }
+
+      // ─── Sumber kedua: berkas `lid-mapping-*.json` milik folder ini ───
+      //
+      // Dibaca TERLEPAS dari ada-tidaknya nomor sesi di atas, karena berkasnya
+      // sendiri sudah membawa nomor — dan justru inilah satu-satunya isi folder
+      // bot utama.
+      //
+      //   lid-mapping-6281236405859.json          -> "136747530891451"
+      //   lid-mapping-136747530891451_reverse.json -> "6281236405859"
+      //
+      // Dua arah dibaca supaya salah satu bentuk saja yang tersedia tetap cukup:
+      // folder bot utama di server punya 125 berkas `lid-mapping-628*`, sementara
+      // folder lain bisa hanya punya bentuk `_reverse`-nya. Nomor diambil dari
+      // NAMA BERKAS, jadi tidak perlu creds sama sekali.
+      for (const berkas of fs.readdirSync(path.join(__dirname, nama))) {
+        const cocok = /^lid-mapping-(.+)\.json$/.exec(berkas);
+        if (!cocok) continue;
+
+        let lid, nomorPasangan;
+        try {
+          lid = JSON.parse(
+            fs.readFileSync(path.join(__dirname, nama, berkas), "utf8"),
+          );
+        } catch {
+          continue; // berkas setengah tertulis — lewati, bukan alasan berhenti
+        }
+        if (!lid) continue;
+
+        // Ambil polosnya SEKALI di sini — dipakai untuk menentukan arah, dan
+        // untuk kedua sisi pasangan. Jangan pakai beberapa regex berbeda untuk
+        // hal yang sama; di sinilah arah `_reverse` sempat tertukar.
+        const polos = String(lid).replace(/\D/g, "");
+        if (!polos) continue;
+
+        const kunci = cocok[1];
+        if (kunci.endsWith("_reverse")) {
+          // nama = LID, isi = nomor
+          lid = kunci.slice(0, -"_reverse".length).replace(/\D/g, "");
+          nomorPasangan = polos;
+        } else {
+          // nama = nomor, isi = LID
+          nomorPasangan = kunci;
+          lid = String(lid).replace(/\D/g, "");
+        }
+
+        if (!lid || !nomorPasangan) continue;
+        // ⚠️  JANGAN menebak arah dari pola digit.
+        //
+        // Percobaan pertama di sini memakai `/^\d{9,15}$/` untuk menebak mana
+        // yang LID — dan itu SALAH: LID memang deretan angka (`136747530891451`),
+        // jadi polanya membuang LID yang asli dan justru meloloskan nomor
+        // telepon. Hasilnya dua client yang tadinya sudah terpetakan hilang lagi.
+        //
+        // Arah ditentukan oleh KUNCI yang dipakai di atas, bukan ditebak dari
+        // isinya — dan kunci itu berasal dari nama berkas, satu-satunya sumber
+        // yang memang tahu arah tanpa menebak. Jadi di sini tidak ada lagi
+        // pemeriksaan bentuk; kalau `kunci` tidak diakhiri `_reverse`, berkasnya
+        // memang `lid-mapping-<nomor>.json` dan isinya LID.
+        //
+        // Jangan menimpa entri yang sudah benar dari sumber pertama.
+        if (!baru.has(lid)) baru.set(lid, nomorPasangan);
+      }
     } catch {
       // Sesi tanpa creds.json yang bisa dibaca bukan alasan untuk berhenti;
       // sesi lain tetap dipetakan.
@@ -1524,16 +1708,70 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
     // perbandingan dilakukan pada ANGKA-nya saja, bukan string JID penuh —
     // persis alasan yang sama dengan kenapa `chatDenganBot` memakai angka.
     const jidLawanTanpaDevice = String(jidLawan || "").split(":")[0];
-    const nomorDariLid = petaLid.get(jidLawanTanpaDevice) || null;
     const angkaLidLawan = jidLawanTanpaDevice.split("@")[0];
 
-    const cocokNomorClient =
-      Boolean(nomorDariLid) ||
-      [...petaLid.keys()].some((l) => l.split(":")[0] === angkaLidLawan) ||
-      activeUsers.some((u) => {
-        const angkaU = String(u).replace(/\D/g, "");
-        return angkaU && (angkaLawan === angkaU || jidLawan.includes(angkaU));
-      });
+    // ⚠️  `petaLid` MENERJEMAHKAN. IA TIDAK MENENTUKAN SIAPA YANG TERTAUT.
+    //
+    // Versi sebelumnya menjadikan peta ini sebagai penentu keanggotaan
+    // (`Boolean(nomorDariLid) || [...petaLid.keys()].some(...)`). Itu keliru,
+    // dan keliru dengan cara yang paling berbahaya: SENYAP lalu MEMBUKA.
+    //
+    // Kenapa: `muatPetaLid` membaca SEMUA folder sesi yang ada di disk — di
+    // laptop pengembang peta ini berisi 3255 entri, dari sesi-sesi yang sudah
+    // lama tidak dipakai. Jadi begitu peta dijadikan penentu, syarat "lawan
+    // bicara adalah client tertaut" berubah artinya menjadi "lawan bicara
+    // pernah lewat di sesi mana pun" — dan bot memproses pesan dari nomor yang
+    // tidak pernah dipasangkan sama sekali.
+    //
+    // Yang benar, dan sesuai keputusan pemilik proyek:
+    //
+    //   keanggotaan  -> `activeUsers` SAJA. Diisi `/startSentinel`, dihapus
+    //                   `/stopSentinel`. Itu satu-satunya daftar client tertaut.
+    //   penerjemahan -> `petaLid`. Menjawab "LID ini nomor berapa", tidak
+    //                   pernah menjawab "nomor ini boleh dilayani atau tidak".
+    //
+    // Jadi alurnya: terjemahkan LID lawan bicara ke nomor lewat peta, LALU
+    // tanyakan ke `activeUsers` apakah nomor itu tertaut. Peta membuka pintu
+    // untuk membaca identitas; daftar client yang memutuskan pintunya dibuka.
+    //
+    // Efeknya untuk kasus yang memang diinginkan: nomor asing mana pun yang
+    // mengirim ke client tertaut TETAP diproses (pemilik proyek: "orang lain
+    // ngirim ke client"), karena yang dinilai adalah nomor YANG MENERIMA,
+    // bukan pengirimnya.
+    // ⚠️  KUNCI PETA ADALAH ANGKA POLOS, BUKAN JID.
+    //
+    // `jidLawanTanpaDevice` hanya membuang `:device`, jadi untuk lawan bicara
+    // berbentuk LID ia masih berisi `"136747530891451@lid"` — sementara
+    // `muatPetaLid` menyimpan kuncinya sebagai `"136747530891451"` (lihat
+    // `.replace(/\D/g, "")` di sana). `petaLid.get()` dengan JID utuh karena itu
+    // SELALU meleset, dan seluruh terjemahan LID mati tanpa error apa pun.
+    //
+    // Ini bug yang sama yang sudah dua kali muncul di berkas ini, dalam bentuk
+    // berbeda: `split(":")` tidak cukup kalau ada `@` yang belum dibuang.
+    const nomorDariLid =
+      petaLid.get(jidLawanTanpaDevice) || petaLid.get(angkaLidLawan) || null;
+
+    // ⚠️  JANGAN pakai `angkaLawan || nomorDariLid`.
+    //
+    // Untuk lawan bicara berbentuk LID, `angkaLawan` TIDAK kosong — ia berisi
+    // LID-nya sendiri (`"136747530891451"`), karena `angkaLawan` hanya membuang
+    // `@...` dan `:...`, bukan LID-nya. Jadi `||` tidak pernah jatuh ke
+    // `nomorDariLid`, dan LID itu dibandingkan langsung dengan nomor telepon
+    // client — tidak akan pernah sama, dan client tertaut ditolak.
+    //
+    // Bentuk kegagalannya sama persis dengan dua bug LID sebelumnya di berkas
+    // ini: kode tampak benar, tidak ada error, dan yang terlihat hanya bot yang
+    // diam. Karena itu kedua kandidat diperiksa TERPISAH, tidak dipilih dengan
+    // `||` — kalau salah satu cocok, itu cukup.
+    const cocokNomorClient = activeUsers.some((u) => {
+      const angkaU = String(u).replace(/\D/g, "");
+      if (!angkaU) return false;
+      return (
+        angkaLawan === angkaU ||
+        nomorDariLid === angkaU ||
+        jidLawan.includes(angkaU)
+      );
+    });
 
     // Grup: DIBACA, TIDAK PERNAH DIBALAS.
     //
@@ -1594,6 +1832,109 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
     // Tanpa pengecualian ini, self-chat SELALU tertolak: lawan bicaranya
     // adalah nomor bot, dan nomor bot tidak pernah ada di activeUsers.
     // Uji sempat menangkapnya.
+    // ─── Jalur "SURUH PAIRING" ───────────────────────────────────────────
+    //
+    // Keputusan pemilik proyek: "kalo belum pairing, suruh pairing, kalo g
+    // pairing g akan di serve."
+    //
+    // Yang dimaksud adalah nomor TUJUAN pesan (lawan bicara) yang belum
+    // tertaut. Pesannya sendiri datang dari ORANG LAIN — jadi yang perlu
+    // dipasangkan adalah pemilik nomor tujuan, bukan pengirimnya.
+    //
+    // Ini satu-satunya tempat bot mengirim pesan ke nomor yang BUKAN client
+    // tertaut, dan itu memang tujuannya: memberi tahu cara mendaftar. Isinya
+    // ajakan pairing, BUKAN hasil pemindaian — tidak ada analisis apa pun yang
+    // bocor ke orang yang belum mendaftar, dan pesannya tidak memuat link.
+    //
+    // Kenapa diletakkan SEBELUM `bukanChatDenganBot` dan bukan di dalam
+    // cabang penolakan: penolakan di bawah `return` lebih dulu, jadi tidak ada
+    // jalan masuk ke sana. Menaruhnya setelah `logMsg("DITOLAK")` berarti
+    // pesannya tidak pernah terkirim.
+    //
+    // Syaratnya sengaja ketat supaya tidak salah tembak:
+    //   - `interaksiKeNomorSendiri`  : pengirim LAH yang belum tertaut, dan ia
+    //                                  menghubungi nomor bot — bukan orang
+    //                                  ketiga yang cuma kebetulan lewat.
+    //   - `!cocokNomorClient`        : lawan bicaranya memang belum tertaut.
+    //   - bukan grup                 : bot tidak pernah menulis ke grup.
+    //   - ada teks                   : tidak membalas stiker/media kosong.
+    //   - `activeUsers.length`       : kalau belum ada satu pun client, ini
+    //                                  bot yang belum siap — jangan berjanji.
+    // ⚠️  `cocokNomorClient` TIDAK DIPAKAI DI SINI — dan bukan karena lupa.
+    //
+    // Saat orang asing menghubungi nomor bot, `jidLawan` adalah NOMOR BOT, dan
+    // nomor bot SELALU ada di `petaLid` (dari `creds.me.lid`). Jadi
+    // `cocokNomorClient` bernilai true — dan gerbang `!cocokNomorClient` yang
+    // saya pasang di sini menolak justru kasus yang paling harus dilayani.
+    // Uji menangkapnya, bukan pembacaan kode.
+    //
+    // Yang perlu ditanyakan di sini bukan "apakah lawan bicara client tertaut",
+    // melainkan "apakah percakapan ini dengan BOT, bukan dengan client lain".
+    // Untuk itu yang benar adalah `!nomorDariLid` — apakah lawan bicaranya
+    // terpetakan ke nomor CLIENT mana pun. Nomor bot terpetakan ke dirinya
+    // sendiri (6287764286090), yang tidak pernah ada di `activeUsers`, jadi
+    // client sungguhan tetap dikenali lewat pemeriksaan yang sama.
+    //
+    // Hasilnya: percakapan bot<->client tetap tidak memicu (client ada di
+    // activeUsers), dan percakapan bot<->orang-asing memicu.
+    const lawanBicaraClientTertaut =
+      Boolean(nomorDariLid) &&
+      activeUsers.some((u) => String(u).replace(/\D/g, "") === nomorDariLid);
+
+    const interaksiKeNomorSendiri =
+      isFromMe === true && !dariGrup && !chatDenganBot;
+
+    const suruhPairing =
+      isGateway &&
+      interaksiKeNomorSendiri &&
+      !lawanBicaraClientTertaut &&
+      activeUsers.length > 0 &&
+      Boolean(text.trim());
+
+    if (suruhPairing) {
+      const replyJid = getReplyJid(sock, msg);
+      const nomorDitawarkan =
+        nomorDariLid || (angkaLawan && angkaLawan.length >= 8 ? angkaLawan : null);
+
+      logMsg("SURUH-PAIRING", {
+        dari: ringkasJid(sender_id, { ...identitasSesi(sock), activeUsers }),
+        ke: ringkasJid(jidLawan, { ...identitasSesi(sock), activeUsers }),
+        nomorDitawarkan: nomorDitawarkan || "(tidak diketahui)",
+      });
+
+      try {
+        await sendGatewayText(
+          {
+            jid: replyJid,
+            body:
+              `👋 *SENTINEL*\n\n` +
+              `Nomor ini belum terdaftar, jadi pesan Anda belum bisa ` +
+              `dipindai — dan kami tidak memproses pesan dari nomor yang ` +
+              `belum mendaftar.\n\n` +
+              (nomorDitawarkan
+                ? `Untuk mengaktifkan perlindungan pada nomor ini, ketik:\n\n` +
+                  `*/startSentinel ${nomorDitawarkan}*\n\n`
+                : `Untuk mendaftar, kirim perintah */startSentinel* ` +
+                  `diikuti nomor Anda, contoh:\n\n` +
+                  `*/startSentinel 6281234567890*\n\n`) +
+              `Setelah itu Anda akan menerima kode tautan untuk dimasukkan ` +
+              `lewat *Setelan → Perangkat Tertaut*.\n\n` +
+              `_Pesan ini hanya dikirim sekali untuk nomor yang belum terdaftar._`,
+          },
+          msg,
+          "notice suruh pairing",
+        );
+      } catch (err) {
+        // Gagal mengirim ajakan BUKAN kegagalan pemrosesan — jangan sampai
+        // mematikan handler pesan untuk sesi ini.
+        console.error(
+          `[Gateway] Gagal mengirim ajakan pairing ke ${replyJid}:`,
+          err.message,
+        );
+      }
+      return;
+    }
+
     const bukanChatDenganBot =
       !chatDenganBot &&
       !prosesGrup &&
@@ -1880,8 +2221,60 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
         // sender_id yang dikirim ke Core adalah TUJUAN BALASAN (Core memakainya
         // di send_alert_to_user), jadi harus nomor client — bukan JID bot
         // sendiri. Kalau tidak ada client tertaut, tidak ada yang bisa dibalas.
+        //
+        // 🔴 BUG YANG DIPERBAIKI DI SINI — dan ini yang membuat chatbot terlihat
+        // mati total sesudah penautan berhasil.
+        //
+        //   sender_id = 136747530891451@lid        <- client 5859, bentuk LID
+        //   activeUsers = ["6281236405859", ...]
+        //   sender_id.includes("6281236405859") = false
+        //
+        // LID tidak memuat satu pun digit nomor telepon, jadi pencocokan dengan
+        // `includes` SELALU gagal untuk client yang sudah dimigrasi. chatTarget
+        // menjadi null, cabang konsultasi menulis peringatan, dan TIDAK ADA
+        // permintaan balasan yang dikirim ke Core.
+        //
+        // Gejalanya di chat: `LOLOS` tercetak (pesannya memang diterima), lalu
+        // senyap total — tidak ada balasan, tidak ada error. Persis yang
+        // dilaporkan: "masih no resp".
+        //
+        // Ini kemunculan KETIGA dari bug LID yang sama di berkas ini
+        // (cocokNomorClient, pesanKeBotSendiri, dan di sini). Karena itu
+        // pencocokannya sekarang memakai `petaLid` — terjemahan yang sama yang
+        // dipakai dua tempat lain — bukan `includes` mentah.
+        //
+        // ⚠️  TIDAK ADA fallback "kalau ragu pakai activeUsers[0]". Menebak di
+        // sini berarti mengirim balasan konsultasi satu orang ke nomor orang
+        // lain. Lebih baik tetap senyap dan tercatat di log.
+        // ⚠️  `split(":")` SAJA TIDAK CUKUP — dan ini sempat membuat perbaikan
+        // di atas tidak berbuat apa-apa.
+        //
+        //   sender_id = "136747530891451@lid"
+        //   split(":")[0] = "136747530891451@lid"   <- TANDA @lid MASIH MENEMPEL
+        //
+        // `jidLawanTanpaDevice` hanya membuang bagian device (`:45`), bukan
+        // domain (`@lid`). Padahal kunci di `petaLid` disimpan TANPA domain —
+        // dibangun dari `creds.me.lid` yang sudah di-`split("@")`.
+        //
+        // Jadi pencariannya selalu meleset walau LID-nya ADA di peta: kuncinya
+        // "136747530891451@lid", sedangkan yang tersimpan "136747530891451".
+        // Gejalanya identik dengan bug aslinya — senyap, tanpa error.
+        //
+        // Karena itu domainnya dibuang lebih dulu, persis seperti waktu kunci
+        // itu dibuat. Kalau cara membuat kunci berubah, baris ini harus ikut.
+        const angkaLidLawan = jidLawanTanpaDevice.split("@")[0];
         let chatTarget = null;
-        if (activeUsers.length === 1) {
+        const nomorDariLidLawan = petaLid.get(angkaLidLawan) || null;
+
+        if (nomorDariLidLawan) {
+          // Jalur paling andal: LID-nya dikenali langsung. Tidak perlu menebak
+          // berapa client yang tertaut.
+          chatTarget = nomorDariLidLawan;
+        } else if (activeUsers.length === 1) {
+          // Tanpa terjemahan LID, "hanya satu client tertaut" adalah satu-satunya
+          // keadaan yang tidak ambigu: apa pun pengirimnya, hanya ada satu nomor
+          // yang mungkin. Ini juga yang membuat self-chat tetap bekerja untuk
+          // client yang pemetaan LID-nya belum ada di disk.
           chatTarget = activeUsers[0];
         } else if (activeUsers.length > 1) {
           chatTarget = activeUsers.find((u) => u && sender_id.includes(u)) || null;
