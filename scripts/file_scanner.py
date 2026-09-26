@@ -129,7 +129,8 @@ def _pindai_anak(daftar: List[Tuple[str, bytes]], sumber: str, konteks, hasil) -
             with open(p, "wb") as f:
                 f.write(data)
             anak = pindai_file(p, konteks["pesan"], log=lambda m: konteks["log"]("  " + m),
-                               vt=konteks["vt"], kedalaman=konteks["kedalaman"] + 1,
+                               vt=konteks["vt"], clamav=konteks["clamav"], mb=konteks["mb"],
+                               kedalaman=konteks["kedalaman"] + 1,
                                nama_klaim=os.path.basename(str(nama)))
             for t in anak["temuan"]:
                 t2 = dict(t)
@@ -638,6 +639,47 @@ def _cek_virustotal(path, sha256, info, konteks, hasil):
             f"Unggahan ke VirusTotal gagal ({up.get('error')}); tidak ada vonis VirusTotal.")
 
 
+def _cek_clamav(path, konteks, hasil):
+    """Tahap 2: mesin antivirus lokal untuk SEMUA jenis file (docs §5.8)."""
+    r = konteks["clamav"](path)
+    hasil["threat_findings"]["clamav_checked"] = bool(r.get("checked"))
+    if r.get("checked") and r.get("found"):
+        hasil["temuan"].append(temuan(
+            "CLAMAV_TERDETEKSI", "CRITICAL",
+            f"Antivirus mendeteksi file ini sebagai malware ({r.get('nama')}).",
+            nama=r.get("nama")))
+        konteks["log"](f"    -> ClamAV: TERDETEKSI {r.get('nama')}")
+    elif r.get("checked"):
+        konteks["log"]("    -> ClamAV: bersih")
+    else:
+        # Tidak dipindai ≠ bersih. Dicatat sekali (di file teratas), tidak
+        # menjadi temuan: ini keterbatasan server, bukan sifat file.
+        hasil["threat_findings"]["clamav_unchecked_reason"] = r.get("error")
+        if konteks["kedalaman"] == 0:
+            konteks["log"](f"    [!] ClamAV tidak memindai: {r.get('error')}")
+
+
+def _cek_malwarebazaar(sha256, konteks, hasil):
+    r = konteks["mb"](sha256)
+    hasil["threat_findings"]["malwarebazaar_checked"] = bool(r.get("checked"))
+    if r.get("checked") and r.get("found"):
+        label = r.get("signature") or ", ".join(r.get("tags") or []) or "malware"
+        hasil["temuan"].append(temuan(
+            "MB_TERDETEKSI", "CRITICAL",
+            f"File ini tercatat sebagai malware di database MalwareBazaar ({label}).",
+            signature=r.get("signature"), tags=r.get("tags")))
+    elif not r.get("checked"):
+        hasil["threat_findings"]["malwarebazaar_unchecked_reason"] = r.get("error")
+
+
+def _clamav_bawaan():
+    return _impor("clamav_client").pindai_berkas
+
+
+def _mb_bawaan():
+    return _impor("malwarebazaar_client").cek_hash_mb
+
+
 def _vt_bawaan():
     vc = _impor("vt_client")
     return {"hash": vc.check_file_hash_vt, "upload": vc.upload_and_scan_file_vt}
@@ -647,7 +689,8 @@ def _vt_bawaan():
 
 def pindai_file(path: str, pesan: str = "", *, log: Callable[[str], None] = print,
                 vt: Optional[Dict[str, Callable]] = None, kedalaman: int = 0,
-                nama_klaim: Optional[str] = None) -> Dict[str, Any]:
+                nama_klaim: Optional[str] = None, clamav: Optional[Callable] = None,
+                mb: Optional[Callable] = None) -> Dict[str, Any]:
     """
     Pindai satu file. Mengembalikan:
       jenis, info_jenis, sha256, temuan[], catatan[], url[], threat_findings{},
@@ -664,7 +707,8 @@ def pindai_file(path: str, pesan: str = "", *, log: Callable[[str], None] = prin
     if nama_klaim is None:
         nama_klaim = os.path.basename(path or "").split("_", 2)[-1]
     konteks = {"log": log, "pesan": pesan, "vt": vt or _vt_bawaan(), "nama_klaim": nama_klaim,
-               "kedalaman": kedalaman}
+               "kedalaman": kedalaman, "clamav": clamav or _clamav_bawaan(),
+               "mb": mb or _mb_bawaan()}
     try:
         with sw.tahap("kenali-jenis"):
             info = _ft.kenali_jenis(path)
@@ -692,6 +736,12 @@ def pindai_file(path: str, pesan: str = "", *, log: Callable[[str], None] = prin
                     f"dijalankan. Program dari chat adalah cara umum menyebarkan virus — "
                     f"jangan jalankan kecuali Anda yakin sumbernya."))
 
+        with sw.tahap("clamav"):
+            try:
+                _cek_clamav(path, konteks, hasil)
+            except Exception as e:
+                hasil["threat_findings"]["clamav_unchecked_reason"] = type(e).__name__
+
         pemeriksa = PEMERIKSA.get(info["jenis"])
         if pemeriksa:
             with sw.tahap(f"periksa-{info['jenis']}"):
@@ -707,6 +757,11 @@ def pindai_file(path: str, pesan: str = "", *, log: Callable[[str], None] = prin
         # dalam arsip tidak sepadan dengan kuota VirusTotal yang sangat terbatas.
         cek = info["jenis"] in JENIS_CEK_REPUTASI and (kedalaman == 0 or info.get("program"))
         if cek:
+            with sw.tahap("malwarebazaar"):
+                try:
+                    _cek_malwarebazaar(hasil["sha256"], konteks, hasil)
+                except Exception as e:
+                    hasil["threat_findings"]["malwarebazaar_unchecked_reason"] = type(e).__name__
             with sw.tahap("virustotal"):
                 try:
                     _cek_virustotal(path, hasil["sha256"], info, konteks, hasil)
