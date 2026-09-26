@@ -1,10 +1,11 @@
 import os
 import uuid
+import logging
+import traceback
 import requests
 from dotenv import load_dotenv
 load_dotenv()
 
-import asyncio
 from fastapi import FastAPI, BackgroundTasks, Request, HTTPException, Header
 from typing import Optional
 from pydantic import BaseModel, field_validator
@@ -23,6 +24,7 @@ from scripts.office_inspector import periksa_office, sinyal_office
 # "apakah kode baru sudah jalan di server?" bisa dijawab dari log saja —
 # tanpa perlu menjalankan skrip apa pun di server.
 _KODE_VERSI = "agent-2026-09-23"
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="SENTINEL Core Pipeline")
 
@@ -36,7 +38,11 @@ if not WEBHOOK_API_KEY:
 
 # [C3 FIX] Direktori karantina yang diizinkan untuk file_path.
 # Semua file_path yang masuk via webhook HARUS berada di dalam direktori ini.
-QUARANTINE_DIR = os.path.abspath(os.getenv("SENTINEL_QUARANTINE_DIR", "./quarantine"))
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+QUARANTINE_DIR = os.path.abspath(os.path.join(
+    PROJECT_ROOT, os.getenv("SENTINEL_QUARANTINE_DIR", "./quarantine")
+))
+os.makedirs(QUARANTINE_DIR, exist_ok=True)
 
 # [P3] In-memory chat session storage untuk percakapan interaktif.
 # Format: { "sender_id": [ {"role": "assistant", "content": "..."}, {"role": "user", "content": "..."}, ... ] }
@@ -242,17 +248,35 @@ def send_alert_to_user(sender_id: str, platform: str, message: str, msg_id: str 
 
 # Urutan keparahan. Dipakai untuk memutuskan apakah alert dikirim.
 SEVERITY_ORDER = ["SAFE", "SUSPICIOUS", "HIGH", "CRITICAL"]
+HERMES_RISK_STATUS = {"SAFE": "SAFE", "SUSPICIOUS": "SUSPICIOUS", "MALICIOUS": "HIGH"}
 
 # Status yang layak dikirim ke user. "SAFE" sengaja TIDAK ada di sini:
 # keputusan user — lebih baik senyap daripada membanjiri client dengan pesan
 # "aman" sampai alert yang benar-benar berbahaya tenggelam.
-ALERTING_STATUSES = {"SUSPICIOUS", "HIGH", "CRITICAL"}
+ALERTING_STATUSES = frozenset(SEVERITY_ORDER[1:])
 
 
-def _worse(a: str, b: str) -> str:
-    """Kembalikan status yang lebih parah dari dua status."""
-    ia = SEVERITY_ORDER.index(a) if a in SEVERITY_ORDER else 0
-    ib = SEVERITY_ORDER.index(b) if b in SEVERITY_ORDER else 0
+def _hermes_status_to_core(status: Optional[str], msg_id: Optional[str] = None) -> Optional[str]:
+    """Kontrak Hermes -> Core; None berarti tidak ada keputusan tambahan."""
+    if status is None:
+        return None
+    if isinstance(status, str) and status in HERMES_RISK_STATUS:
+        return HERMES_RISK_STATUS[status]
+    # Status mentah bisa memuat teks dari model; jangan salin ke log.
+    logger.warning("Status risiko tidak dikenal; memakai SUSPICIOUS (msg_id=%r)", msg_id)
+    return "SUSPICIOUS"
+
+
+def _worse(a: str, b: Optional[str], *, msg_id: Optional[str] = None) -> str:
+    """Gabungkan keputusan tanpa menurunkan risiko deterministik."""
+    if a not in SEVERITY_ORDER:
+        a = _hermes_status_to_core(a, msg_id) or "SAFE"
+    if b is None:
+        return a
+    if b not in SEVERITY_ORDER:
+        b = _hermes_status_to_core(b, msg_id)
+    ia = SEVERITY_ORDER.index(a)
+    ib = SEVERITY_ORDER.index(b)
     return a if ia >= ib else b
 
 
@@ -319,7 +343,7 @@ def _sinyal_rantai_redirect(url: str) -> list:
         return []
 
 
-async def process_threat_pipeline(
+def process_threat_pipeline(
     sender_id: str,
     platform: str,
     file_path: str = None,
@@ -328,8 +352,16 @@ async def process_threat_pipeline(
     original_message: str = None,
     msg_id: str = None
 ):
+    # Starlette menjalankan fungsi sinkron ini di threadpool.
+    log_context = f"msg_id={msg_id!r}"
+    cleanup_path = None
     try:
-        print(f"\n[Pipeline Start] Memproses pesan dari {sender_id}")
+        print(f"\n[Pipeline Start] {log_context} Memproses pesan dari {sender_id}")
+        if file_path:
+            # Periksa ulang saat worker mulai; hanya berkas sah yang dimiliki
+            # pipeline untuk dibersihkan. Pemanggil langsung juga tetap dijaga.
+            file_path = validate_file_path(file_path)
+            cleanup_path = file_path
         scan_id = f"STN-{str(uuid.uuid4())[:8].upper()}"
         scan_report = {
             "scan_id": scan_id,
@@ -680,14 +712,14 @@ async def process_threat_pipeline(
         # --- Tingkat 1 & 3: Hermes sebagai agent ---
         # Agent menerima SELURUH hasil mentah semua lapis dan boleh memakai tool
         # sendiri untuk memverifikasi. Ia tidak menggantikan keputusan
-        # deterministik di atas — ia hanya bisa MENAIKKAN status ke SUSPICIOUS,
-        # tidak pernah menurunkannya, dan tidak pernah memvonis "berbahaya".
+        # deterministik di atas — SUSPICIOUS dapat menaikkan kecurigaan dan
+        # MALICIOUS dipetakan ke HIGH. CRITICAL hanya berasal dari scanner.
         # Kode LAMA mencetak "[Lapis 5] Memanggil DeepSeek AI (Hermes)..." di
         # sini. Baris ini sengaja dinamai berbeda: log boot uvicorn identik
         # antara versi lama dan baru, jadi baris inilah satu-satunya penanda di
         # log yang membuktikan Hermes benar-benar dipanggil sebagai AGENT
         # (dengan tool), bukan sekadar formatter sekali jalan.
-        print(f"[Lapis 5] Hermes agent menyelidiki... (kode {_KODE_VERSI})")
+        print(f"[Lapis 5] {log_context} Hermes agent menyelidiki... (kode {_KODE_VERSI})")
         agent_result = run_hermes_agent(
             {
                 "scan_id": scan_id,
@@ -717,17 +749,18 @@ async def process_threat_pipeline(
         # --- Gerbang pengiriman ---
         # Kirim kalau CRITICAL/HIGH (deterministik atau dari agent), atau
         # SUSPICIOUS (agent berhasil menaikkan di zona abu-abu). Senyap kalau SAFE.
-        agent_status = agent_result.get("status")
-        if agent_status:
-            scan_report["risk_level"] = _worse(scan_report["risk_level"], agent_status)
+        agent_status = _hermes_status_to_core(agent_result.get("status"), msg_id)
+        scan_report["risk_level"] = _worse(
+            scan_report["risk_level"], agent_status, msg_id=msg_id
+        )
 
         risk = scan_report["risk_level"]
         if risk not in ALERTING_STATUSES:
-            print(f"[Pipeline] Status {risk} — senyap (tidak ada alert dikirim).")
-            print(f"[Pipeline] Trace agent: {len(scan_report['agent_trace'])} langkah")
+            print(f"[Pipeline] {log_context} Status {risk} — senyap (tidak ada alert dikirim).")
+            print(f"[Pipeline] {log_context} Trace agent: {len(scan_report['agent_trace'])} langkah")
             return
 
-        print(f"[Pipeline] Status {risk} — mengirim alert ke {sender_id}")
+        print(f"[Pipeline] {log_context} Status {risk} — mengirim alert ke {sender_id}")
 
         # [P3] Simpan peringatan pertama ke memori agar AI ingat konteks saat user membalas
         CHAT_MEMORY[sender_id] = [
@@ -739,16 +772,32 @@ async def process_threat_pipeline(
             # Alert yang tidak sampai berarti seluruh analisis di atas tidak
             # ada gunanya bagi user. Buat itu terlihat jelas di log, bukan
             # terkubur sebagai satu baris di antara log pipeline.
-            print(f"[Pipeline] ⚠️  ALERT TIDAK TERKIRIM ke {sender_id} "
+            print(f"[Pipeline] {log_context} ⚠️  ALERT TIDAK TERKIRIM ke {sender_id} "
                   f"(kategori: {hasil_kirim.get('kategori')}, "
                   f"HTTP {hasil_kirim.get('status_code')}) — {hasil_kirim.get('error')}")
         else:
-            print(f"[Pipeline] ✅ Alert terkirim ke {sender_id}")
+            print(f"[Pipeline] {log_context} ✅ Alert terkirim ke {sender_id}")
 
     except Exception as e:
-        print(f"[Pipeline Error] {e}")
-        import traceback
-        traceback.print_exc()
+        print(f"[Pipeline Error] {log_context} jenis={type(e).__name__}\n"
+              f"{''.join(traceback.format_tb(e.__traceback__))}")
+    finally:
+        if cleanup_path:
+            try:
+                # Jangan hapus jika path keluar dari karantina setelah analisis
+                # (misalnya direktori/symlink diganti selama worker berjalan).
+                validate_file_path(cleanup_path)
+                os.remove(cleanup_path)
+                print(f"[Pipeline] {log_context} Berkas karantina dihapus.")
+            except HTTPException as error:
+                if error.status_code != 404:
+                    logger.warning("Pembersihan karantina ditolak (msg_id=%r, HTTP %s)",
+                                   msg_id, error.status_code)
+            except FileNotFoundError:
+                pass  # Berkas sudah dibersihkan.
+            except OSError as error:
+                logger.warning("Pembersihan karantina gagal (msg_id=%r, jenis=%s)",
+                               msg_id, type(error).__name__)
 
 
 # ---------- API Endpoints ----------
@@ -789,14 +838,14 @@ async def ingest_message(
 
 # ---------- [P3] Chat Interaktif ----------
 
-async def process_chat_reply(payload: ChatPayload):
+def process_chat_reply(payload: ChatPayload):
     """
     [P3] Background task untuk memproses balasan chat interaktif dari user.
     Mengambil histori percakapan, menambahkan pesan baru, dan memanggil AI
     dengan konteks penuh agar jawaban AI koheren dan kontekstual.
     """
     try:
-        print(f"\n[Chat] Memproses balasan dari {payload.sender_id}: \"{payload.message[:50]}...\"")
+        print(f"\n[Chat] msg_id={payload.msg_id!r} Memproses balasan dari {payload.sender_id}")
 
         # --- ANTI-PANTULAN, SEBELUM GUARDRAIL DAN SEBELUM LLM ---
         #
@@ -855,7 +904,8 @@ async def process_chat_reply(payload: ChatPayload):
             _BALASAN_TERAKHIR[payload.sender_id] = ai_reply.strip()
 
     except Exception as e:
-        print(f"[Chat Error] {e}")
+        print(f"[Chat Error] msg_id={payload.msg_id!r} jenis={type(e).__name__}\n"
+              f"{''.join(traceback.format_tb(e.__traceback__))}")
 
 
 @app.post("/webhook/chat")

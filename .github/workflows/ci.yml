@@ -39,7 +39,7 @@ jobs:
       - name: Pasang dependensi
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt pytest httpx
 
       # Diurutkan dari yang paling murah dan paling menentukan. Kalau ada
       # kredensial yang ikut ter-commit, kita ingin tahu SEBELUM uji lain
@@ -91,6 +91,28 @@ jobs:
       # mendatang gagal di sini, bukan diam-diam di server.
       - name: Uji ekstraktor link PDF
         run: python scripts/test_pdf_extractor.py
+
+      # Kontrak status Hermes -> Core. Dulu `_worse('SAFE', 'MALICIOUS')`
+      # menghasilkan SAFE, jadi vonis berbahaya dari Hermes dibuang oleh
+      # gerbang pengiriman sementara semua uji komponen tetap hijau.
+      # Tanpa jaringan, tanpa API key: scanner, LLM, dan pengiriman ditiru.
+      - name: Uji kontrak status Core
+        run: python -m pytest scripts/test_status_contract.py -q
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # Fitur utama SENTINEL: pemantauan pasif. Menjalankan SELURUH
+      # wa_gateway/index.js (termasuk startServer dan pemulihan sesi) dengan
+      # WhatsApp tiruan, lalu meneruskan payload ke Core Python sungguhan.
+      # Sebelum uji ini ada, link dari orang asing dan dari grup ditolak
+      # gateway tanpa satu pun uji yang gagal. Tidak perlu `npm install`:
+      # semua modul gateway ditiru.
+      - name: Uji penerimaan gateway WhatsApp
+        env:
+          SENTINEL_TEST_PYTHON: python
+        run: node scripts/test_gateway_routing.js
 
   test-berapi:
     name: Uji yang butuh API key

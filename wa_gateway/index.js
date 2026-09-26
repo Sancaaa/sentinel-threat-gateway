@@ -435,24 +435,43 @@ muatPetaLid();
 
 const sessions = {}; // Map sessionKey -> { sock, contactsMap, messageRetryCache }
 
+// Status koneksi terakhir per sesi: sessionKey -> { koneksi, kodeTerakhir, sejak }.
+// Proses yang hidup belum membuktikan akun client sedang dipantau — ini yang
+// menjawab pertanyaan itu (lihat GET /api/sessions).
+const statusSesi = {};
+
 // Anti-loop: id pesan yang SUDAH dianalisis, dan batas ukurannya.
 //
 // Bot utama memantau semua chat yang masuk, dan teks alert-nya selalu memuat
 // URL yang dianalisis. Tanpa ingatan ini, alert yang bot kirim akan terbaca
 // sebagai pesan masuk dan memicu analisis baru tanpa henti.
-const pesanTeranalisis = new Set();
-const BATAS_INGATAN_PESAN = 2000;
-
-// Grup yang baru saja menghasilkan laporan. Grup tidak dibalas, jadi tidak ada
-// loop alert yang perlu diputus — yang perlu dicegah berbeda: pesan yang SAMA
-// dilaporkan berkali-kali, sekali untuk tiap anggota grup yang akunnya juga
-// membaca pesan itu.
 //
-// Memori `msg_id` di atas TIDAK menutup kasus ini, karena id pesan berumur
-// pendek dan bot utama sering reconnect. Jeda per grup membuat satu percakapan
-// grup menghasilkan paling banyak satu laporan.
-const ingatanGrup = new Map();
-const INGATAN_GRUP_MS = 30_000;
+// ⚠️  KUNCINYA `${sessionKey}:${msg_id}`, BUKAN `msg_id` saja.
+//
+// Satu pesan grup diterima oleh SETIAP sesi client yang ada di grup itu, dengan
+// id yang sama. Dengan kunci global, hanya sesi pertama yang memproses — client
+// kedua di grup yang sama tidak pernah dilindungi. Tiap client adalah pemilik
+// perlindungannya sendiri, jadi tiap sesi berhak atas analisisnya sendiri.
+//
+// Dulu di sini juga ada `ingatanGrup`: jeda 30 detik per grup. Itu DIHAPUS.
+// Jeda itu diisi oleh obrolan teks biasa, jadi grup yang ramai bisa menahan
+// pemindaian link berbahaya tanpa batas — persis kebalikan dari tujuannya.
+// Pengulangan event saat reconnect sudah ditangani dedup per sesi di bawah.
+const pesanTeranalisis = new Set();
+const BATAS_INGATAN_PESAN = 5000;
+
+function kunciDedup(sessionKey, idPesan) {
+  return idPesan ? `${sessionKey}:${idPesan}` : null;
+}
+
+function tandaiTeranalisis(kunci) {
+  if (!kunci) return;
+  pesanTeranalisis.add(kunci);
+  // Batasi ukuran supaya tidak tumbuh tanpa batas selama bot hidup.
+  if (pesanTeranalisis.size > BATAS_INGATAN_PESAN) {
+    pesanTeranalisis.delete(pesanTeranalisis.values().next().value);
+  }
+}
 
 // Identitas browser/device yang dilaporkan ke WhatsApp.
 //
@@ -659,8 +678,262 @@ const authenticateApiKey = (req, res, next) => {
   next();
 };
 
+// ─── Deteksi link ─────────────────────────────────────────────────────────
+//
+// ==================== KENAPA TIDAK CUKUP `http://` DAN `www.` ====================
+//
+// Versi lama hanya mengenali link yang diawali `http(s)://` atau `www.`.
+// Padahal bentuk yang PALING sering dipakai penipu di WhatsApp justru tanpa
+// keduanya — dan WhatsApp tetap menampilkannya sebagai link yang bisa diklik:
+//
+//     "bit.ly/hadiah123"                -> dulu: tidak terdeteksi
+//     "klik bca-verifikasi.xyz/login"   -> dulu: tidak terdeteksi
+//     "s.id/promo"                      -> dulu: tidak terdeteksi
+//
+// Dan link tanpa skema yang SUDAH terdeteksi (`www.x.com`) pun dikirim ke Core
+// apa adanya: `urlparse("www.x.com/a").netloc == ""` dan `requests` menolaknya
+// (MissingSchema). Pemeriksaan TLD, pembacaan halaman, dan rantai redirect
+// gagal diam-diam. Karena itu semua link tanpa skema dinormalisasi ke
+// `http://...` sebelum dikirim — `http` supaya rantai redirect ke `https`
+// tetap bisa diikuti.
+
+// Domain polos TANPA path hanya diterima kalau TLD-nya nyata. Tanpa daftar ini
+// "laporan.pdf", "Pak.Budi", atau "node.js" ikut dipindai. Dengan path/port
+// (`xxx.yyy/...`) TLD apa pun diterima: itu sinyal link yang kuat.
+const TLD_NEGARA = new Set(
+  ("ac ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd be bf bg bh bi bj bm bn bo br bs " +
+    "bt bw by bz ca cc cd cf cg ch ci ck cl cm cn co cr cu cv cw cx cy cz de dj dk dm do dz ec ee " +
+    "eg er es et eu fi fj fk fm fo fr ga gd ge gf gg gh gi gl gm gn gp gq gr gs gt gu gw gy hk hm " +
+    "hn hr ht hu id ie il im in io iq ir is it je jm jo jp ke kg kh ki km kn kp kr kw ky kz la lb " +
+    "lc li lk lr ls lt lu lv ly ma mc md me mg mh mk ml mm mn mo mp mq mr ms mt mu mv mw mx my mz " +
+    "na nc ne nf ng ni nl no np nr nu nz om pa pe pf pg ph pk pl pm pn pr ps pt pw py qa re ro rs " +
+    "ru rw sa sb sc sd se sg sh si sk sl sm sn so sr ss st su sv sx sy sz tc td tf tg th tj tk tl " +
+    "tm tn to tr tt tv tw tz ua ug uk us uy uz va vc ve vg vi vn vu wf ws ye yt za zm zw").split(" "),
+);
+// gTLD umum, ditambah yang sering disalahgunakan untuk phishing. `zip` dan
+// `mov` sengaja ADA walau bentrok dengan nama berkas: domain seperti
+// "microsoft-update.zip" adalah teknik phishing nyata, dan salah tangkap hanya
+// berarti satu pemindaian yang berakhir SAFE (senyap), bukan alert palsu.
+const TLD_GENERIK = new Set(
+  ("com net org info biz gov edu int mil app dev xyz top site online shop store click link live " +
+    "club icu buzz vip fun space website tech cloud work life today world win bid loan zip mov lol " +
+    "cam rest bar monster cyou sbs cfd quest beauty hair skin mobi pro asia bio blog news email " +
+    "support services digital network center company solutions agency media group web page one " +
+    "best help host press tel name").split(" "),
+);
+
+// Karakter tak terlihat yang bisa disisipkan ke dalam link supaya lolos
+// deteksi (mis. "bit​.ly/x") sementara tetap terbaca oleh korban.
+const KARAKTER_TAK_TERLIHAT = /[­​-‍⁠﻿]/g;
+
+const POLA_URL_BERSKEMA = /https?:\/\/[^\s<>"]+/giu;
+
+// Label domain: huruf/angka Unicode (menangkap homograf seperti "bса.com" yang
+// memakai huruf Kirilik) dan tanda hubung di tengah. `(?<!...)` mencegah
+// potongan email ("budi@gmail.com") dan potongan token lain ikut tertangkap.
+// Tidak ada kuantifier bertumpuk yang bisa saling berebut karakter, jadi
+// tidak rentan ReDoS (diuji dengan input jahat).
+const POLA_DOMAIN_POLOS =
+  /(?<![\p{L}\p{N}@._\-\/:])((?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?\.)+(?:(\p{L}{2,24})|(xn--[a-z0-9-]{1,59}))|(?:\d{1,3}\.){3}\d{1,3})(:\d{2,5})?([\/?#][^\s<>"]*)?/giu;
+
+// Satu pesan berisi ratusan link bukan percakapan wajar — itu cara membanjiri
+// scanner dan kuota VirusTotal/LLM. Sepuluh pertama sudah cukup untuk alert.
+const BATAS_URL_PER_PESAN = 10;
+
+/** Buang tanda baca penutup kalimat yang ikut menempel di akhir link. */
+function rapikanAkhirUrl(url) {
+  let hasil = url.replace(/[.,;:!?'"»”’…]+$/u, "");
+  const pasangan = { ")": "(", "]": "[", "}": "{" };
+  for (;;) {
+    const akhir = hasil.slice(-1);
+    const buka = pasangan[akhir];
+    if (!buka) break;
+    // Kurung penutup hanya dibuang kalau tidak punya pasangan di dalam link
+    // itu sendiri — "wiki/Foo_(bar)" harus tetap utuh.
+    if (hasil.split(buka).length >= hasil.split(akhir).length) break;
+    hasil = hasil.slice(0, -1).replace(/[.,;:!?'"»”’…]+$/u, "");
+  }
+  return hasil;
+}
+
+function ipv4Sah(ip) {
+  return ip.split(".").every((b) => Number(b) <= 255);
+}
+
 function extractUrls(text) {
-  return text.match(/https?:\/\/[^\s<>"]+|www\.[^\s<>"]+/g) || [];
+  const bersih = String(text || "").replace(KARAKTER_TAK_TERLIHAT, "");
+  const hasil = [];
+
+  // 1. Link berskema: diambil apa adanya (termasuk host yang tidak lazim,
+  //    mis. `http://localhost:8080`), lalu DIHAPUS dari teks supaya domainnya
+  //    tidak terhitung dua kali di langkah 2.
+  const sisa = bersih.replace(POLA_URL_BERSKEMA, (cocok) => {
+    const url = rapikanAkhirUrl(cocok);
+    if (/^https?:\/\/[^\/?#\s]/i.test(url)) hasil.push(url);
+    return " ";
+  });
+
+  // 2. Domain polos tanpa skema.
+  for (const m of sisa.matchAll(POLA_DOMAIN_POLOS)) {
+    const [, host, tldHuruf, tldPunycode, port, jalur] = m;
+    const adaJalurAtauPort = Boolean(jalur || port);
+    const adalahIp = !tldHuruf && !tldPunycode;
+
+    let diterima;
+    if (adalahIp) {
+      // IP polos tanpa path/port terlalu sering berupa angka biasa.
+      diterima = adaJalurAtauPort && ipv4Sah(host);
+    } else {
+      const tld = (tldHuruf || tldPunycode).toLowerCase();
+      diterima =
+        adaJalurAtauPort ||
+        /^www\./i.test(host) ||
+        Boolean(tldPunycode) ||
+        TLD_NEGARA.has(tld) ||
+        TLD_GENERIK.has(tld);
+    }
+    if (!diterima) continue;
+
+    const url = rapikanAkhirUrl(m[0]);
+    hasil.push(`http://${url}`);
+  }
+
+  return [...new Set(hasil)].slice(0, BATAS_URL_PER_PESAN);
+}
+
+/**
+ * Buka pembungkus pesan sampai ke isi yang sebenarnya.
+ *
+ * WhatsApp membungkus pesan dalam beberapa lapis: pesan sementara
+ * (`ephemeralMessage`, sering dipakai di grup), sekali-lihat (`viewOnce*`),
+ * dan dokumen ber-caption. Tanpa dibuka, `conversation` dan
+ * `extendedTextMessage` di lapis luar kosong — teksnya terbaca "" dan link
+ * phishing di dalamnya tidak pernah terdeteksi.
+ */
+function bukaIsiPesan(message) {
+  let isi = message;
+  for (let i = 0; i < 5 && isi; i++) {
+    const dalam =
+      isi.ephemeralMessage?.message ||
+      isi.viewOnceMessage?.message ||
+      isi.viewOnceMessageV2?.message ||
+      isi.viewOnceMessageV2Extension?.message ||
+      isi.documentWithCaptionMessage?.message;
+    if (!dalam) break;
+    isi = dalam;
+  }
+  return isi || {};
+}
+
+/** Teks yang bisa memuat link: isi chat, atau caption gambar/video/dokumen. */
+function ambilTeksPesan(isi) {
+  return (
+    isi.conversation ||
+    isi.extendedTextMessage?.text ||
+    isi.imageMessage?.caption ||
+    isi.videoMessage?.caption ||
+    isi.documentMessage?.caption ||
+    ""
+  );
+}
+
+/**
+ * Folder karantina HARUS sama dengan `QUARANTINE_DIR` di main.py — Core
+ * menolak (HTTP 400) setiap `file_path` di luar folder itu. Path relatif di
+ * `.env` dibaca relatif ke ROOT PROJECT, bukan cwd (kontrak §2.2 di
+ * docs/PEMBAGIAN_TUGAS_DEV_RAMA.md).
+ */
+const QUARANTINE_DIR = path.resolve(
+  path.join(__dirname, ".."),
+  process.env.SENTINEL_QUARANTINE_DIR || "./quarantine",
+);
+
+/**
+ * Nama internal berkas karantina: tanpa folder, tanpa karakter aneh, dan unik.
+ * Nama asli dari pengirim TIDAK dipercaya — ia bisa memuat `../` atau nama
+ * yang sengaja bentrok dengan berkas lain.
+ */
+function namaFileKarantina(namaAsli) {
+  const dasar = path
+    .basename(String(namaAsli || "berkas.bin"))
+    .replace(/[^\w.\-]+/g, "_")
+    .replace(/^\.+/, "")
+    .slice(-120);
+  const acak = Math.random().toString(36).slice(2, 8);
+  return `${Date.now()}_${acak}_${dasar || "berkas.bin"}`;
+}
+
+// Batas unduhan lampiran. Sama dengan batas unggah VirusTotal publik; berkas
+// lebih besar tidak bisa dipindai Core, jadi mengunduhnya hanya memakan disk
+// dan memori — dan membuka jalan bagi pengirim yang sengaja membanjiri server.
+const BATAS_UKURAN_BERKAS = 32 * 1024 * 1024;
+
+/**
+ * Unduh lampiran dokumen ke folder karantina. Mengembalikan path absolut, atau
+ * null kalau berkas dilewati/gagal (kegagalan dicatat, tidak dilempar).
+ */
+async function unduhKeKarantina(docMsg, sessionKey) {
+  const ukuran = Number(docMsg.fileLength || 0);
+  if (ukuran > BATAS_UKURAN_BERKAS) {
+    console.warn(
+      `[${sessionKey}] ⚠️  Lampiran ${ukuran} byte melebihi batas ` +
+        `${BATAS_UKURAN_BERKAS} byte — tidak diunduh.`,
+    );
+    return null;
+  }
+
+  try {
+    fs.mkdirSync(QUARANTINE_DIR, { recursive: true });
+    const stream = await downloadContentFromMessage(docMsg, "document");
+    const potongan = [];
+    let total = 0;
+    for await (const chunk of stream) {
+      total += chunk.length;
+      // `fileLength` datang dari pengirim, jadi tidak dipercaya penuh.
+      if (total > BATAS_UKURAN_BERKAS) throw new Error("melebihi batas ukuran");
+      potongan.push(chunk);
+    }
+    const file_path = path.join(QUARANTINE_DIR, namaFileKarantina(docMsg.fileName));
+    fs.writeFileSync(file_path, Buffer.concat(potongan));
+    return file_path;
+  } catch (err) {
+    console.error(`[${sessionKey}] Gagal mengunduh lampiran: ${err.message}`);
+    return null;
+  }
+}
+
+/**
+ * Apakah JID ini nomor BOT UTAMA? Dipakai sesi client supaya alert yang
+ * dikirim bot ke client (selalu memuat URL yang dianalisis) tidak dipindai
+ * ulang sebagai "pesan masuk dari orang lain" — itu akan jadi loop tanpa henti:
+ *
+ *   alert bot -> masuk ke sesi client -> dipindai -> alert baru -> ...
+ */
+function dariBotUtama(jid) {
+  const gw = sessions[GATEWAY_KEY]?.sock;
+  if (!gw || !jid) return false;
+  const angka = String(jid).split(":")[0].split("@")[0];
+  if (!angka) return false;
+  const { nomorBot, lidBot } = identitasSesi(gw);
+  const lidDariNomorBot = nomorBot ? lidDariNomor(nomorBot) : null;
+  return [nomorBot, lidBot, lidDariNomorBot].filter(Boolean).includes(angka);
+}
+
+/**
+ * Pesan yang tertunda saat sesi offline dikirim Baileys sebagai
+ * `type: "append"` (messages-recv: `node.attrs.offline ? 'append' : 'notify'`).
+ * Itu justru pesan yang masuk selama restart/deploy — harus tetap dipindai,
+ * tapi dibatasi umurnya supaya reconnect tidak membanjiri client dengan alert
+ * untuk pesan berhari-hari lalu.
+ */
+const BATAS_UMUR_PESAN_OFFLINE_S = 24 * 60 * 60;
+
+function pesanMasihRelevan(msg, tipe) {
+  if (tipe === "notify") return true;
+  if (tipe !== "append") return false;
+  const detik = Number(msg.messageTimestamp || 0);
+  if (!detik) return false;
+  return Date.now() / 1000 - detik <= BATAS_UMUR_PESAN_OFFLINE_S;
 }
 
 /**
@@ -786,6 +1059,53 @@ function cancelPairing(number, reason) {
     if (fs.existsSync(folderPath)) {
       fs.rmSync(folderPath, { recursive: true, force: true });
       logPair("pairing:cleanup", { number });
+    }
+  }, 1500);
+}
+
+/**
+ * Hentikan pemantauan satu client SECARA NYATA.
+ *
+ * Versi lama `/stopSentinel <nomor>` hanya menghapus nomor dari `activeUsers`
+ * dan menghapus entri `sessions` — socket-nya tetap hidup, listener
+ * `messages.upsert`-nya tetap terpasang, dan akun client TETAP dibaca server.
+ * Bagi pemilik akun itu, "dinonaktifkan" ternyata bohong.
+ *
+ * Yang dilakukan di sini:
+ *   1. Lepas semua listener supaya tidak ada pesan yang diproses lagi dan
+ *      penutupan socket tidak memicu reconnect.
+ *   2. `logout()` — mencabut perangkat tertaut dari akun client di sisi
+ *      WhatsApp, sehingga kredensial di disk tidak berlaku lagi.
+ *   3. Hapus folder kredensial. Kredensial yang bisa membaca WhatsApp orang
+ *      lain tidak boleh tertinggal di server setelah pemiliknya berhenti.
+ */
+async function hentikanSesiClient(number) {
+  const sock = sessions[number]?.sock;
+  delete sessions[number];
+
+  if (sock) {
+    for (const ev of ["messages.upsert", "connection.update", "creds.update"]) {
+      try {
+        sock.ev.removeAllListeners(ev);
+      } catch (e) {}
+    }
+    try {
+      await sock.logout();
+    } catch (e) {
+      // Socket sedang tidak tersambung: logout gagal, perangkat masih terlihat
+      // di HP client sampai dicabut manual. Tetap tutup socket-nya.
+      logPair("session:logout-failed", { number, err: e.message });
+      try {
+        sock.end(new Error("Sentinel dihentikan"));
+      } catch (e2) {}
+    }
+  }
+
+  const folderPath = path.join(__dirname, `auth_info_baileys_${number}`);
+  setTimeout(() => {
+    if (fs.existsSync(folderPath)) {
+      fs.rmSync(folderPath, { recursive: true, force: true });
+      logPair("session:stopped-cleanup", { number });
     }
   }, 1500);
 }
@@ -1046,6 +1366,16 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
     const { connection, qr, lastDisconnect, isNewLogin, receivedPendingNotifications } = update;
     const statusCode = getStatusCode(lastDisconnect?.error);
 
+    // Hanya socket yang MASIH terdaftar untuk sesi ini yang boleh menulis
+    // status — socket lama yang sedang ditutup tidak boleh menimpanya.
+    if (connection && sessions[sessionKey]?.sock === sock) {
+      statusSesi[sessionKey] = {
+        koneksi: connection,
+        kodeTerakhir: statusCode || null,
+        sejak: new Date().toISOString(),
+      };
+    }
+
     // Jejak lengkap setiap transisi koneksi. Sebelumnya hanya `connection`
     // yang dicetak, sehingga tahap registrasi/pairing tidak terlihat sama sekali.
     logPair("connection.update", {
@@ -1141,6 +1471,27 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
           if (fs.existsSync(cleanupPath))
             fs.rmSync(cleanupPath, { recursive: true, force: true });
         }, 2000);
+
+        // Client mencabut perangkat SENTINEL dari HP-nya. Tanpa ini nomornya
+        // tetap tercatat "aktif" padahal tidak ada lagi yang memantau — dan
+        // pemiliknya mengira masih terlindungi.
+        if (!isGateway && activeUsers.includes(sessionKey) && !pairingJobs.has(sessionKey)) {
+          activeUsers = activeUsers.filter((id) => id !== sessionKey);
+          saveActiveUsers(activeUsers);
+          logPair("session:revoked", { number: sessionKey });
+          await sendGatewayText(
+            {
+              jid: `${sessionKey}@s.whatsapp.net`,
+              body:
+                `⚠️ *Perlindungan SENTINEL untuk ${sessionKey} berhenti.*\n\n` +
+                `Perangkat tertaut SENTINEL sudah dicabut dari akun ini, jadi ` +
+                `pesan yang masuk tidak lagi dipindai.\n\n` +
+                `Ketik */startSentinel ${sessionKey}* untuk mengaktifkannya lagi.`,
+            },
+            null,
+            "notice sesi dicabut",
+          );
+        }
         return;
       }
 
@@ -1396,19 +1747,146 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
     }
   });
 
+  // ─── Penerima pesan ────────────────────────────────────────────────────
+  //
+  // `m.messages` adalah ARRAY. Versi lama hanya membaca `m.messages[0]`, jadi
+  // pesan lain dalam satu batch (umum saat reconnect) hilang tanpa jejak.
+  //
+  // Dua peran, dua jalur — SENGAJA dipisah:
+  //   - gateway (nomor bot): perintah, konsultasi, dan link yang dikirim
+  //     client ke bot untuk dicek. Aturan Gerbang 0 berlaku di sini.
+  //   - client (akun yang dilindungi): pemantauan pasif. Pemilik perlindungan
+  //     SELALU `sessionKey`; pengirim boleh siapa saja. Tidak pernah membalas,
+  //     tidak pernah konsultasi.
+  //
+  // Dulu keduanya berbagi Gerbang 0, yang menanyakan "apakah PENGIRIM client
+  // tertaut?". Di sesi client itu pertanyaan yang salah: link dari orang asing
+  // ditolak, dan hanya pengujian antar-nomor yang sama-sama tertaut yang
+  // "berhasil". Lihat laporan_claude.md, akar masalah 1 dan 2.
   sock.ev.on("messages.upsert", async (m) => {
-    const msg = m.messages[0];
-    if (!msg.message) return;
+    for (const msg of m.messages || []) {
+      // Cache untuk fix encryption retry bug — untuk SEMUA pesan, apa pun jenisnya.
+      if (msg?.key?.id && msg.message) {
+        messageRetryCache.set(msg.key.id, msg.message);
+      }
+      if (!msg?.message || !pesanMasihRelevan(msg, m.type)) continue;
 
-    // Cache untuk fix encryption retry bug
-    if (msg.key?.id && msg.message) {
-      messageRetryCache.set(msg.key.id, msg.message);
+      // Satu pesan yang gagal tidak boleh menghentikan pesan lain di batch.
+      try {
+        if (isGateway) await tanganiPesanGateway(msg);
+        else await tanganiPesanClient(msg);
+      } catch (err) {
+        console.error(
+          `[${sessionKey}] ❌ Gagal memproses pesan ${msg.key?.id || "?"}: ${err.message}`,
+        );
+      }
+    }
+  });
+
+  /**
+   * Pemantauan pasif di sesi CLIENT: setiap link/berkas yang MASUK ke akun
+   * yang dilindungi dikirim ke Core, dan alertnya selalu untuk `sessionKey`.
+   */
+  async function tanganiPesanClient(msg) {
+    // Nomor yang sudah /stopSentinel tidak dipantau lagi, walau socket-nya
+    // entah bagaimana masih hidup.
+    if (!activeUsers.includes(sessionKey)) return;
+
+    const remoteJid = String(msg.key.remoteJid || "");
+    if (!remoteJid || remoteJid === "status@broadcast" || remoteJid.endsWith("@newsletter")) {
+      return;
     }
 
+    // Pesan yang dikirim client SENDIRI (dari HP-nya) bukan ancaman bagi dirinya.
+    // Ini juga menutup pesan client ke bot utama — itu urusan sesi gateway.
+    if (msg.key.fromMe) return;
+
+    const dariGrup = remoteJid.endsWith("@g.us");
+    const jidPengirim = dariGrup ? String(msg.key.participant || "") : remoteJid;
+
+    // Alert dari bot utama SELALU memuat URL yang dianalisis. Kalau dipindai
+    // lagi, setiap alert melahirkan alert baru tanpa henti.
+    if (dariBotUtama(jidPengirim)) return;
+
+    const isi = bukaIsiPesan(msg.message);
+    const text = ambilTeksPesan(isi);
+    const urls = extractUrls(text);
+    const docMsg = isi.documentMessage || null;
+
+    // Teks biasa (tanpa link/berkas) tidak diteruskan ke mana pun: percakapan
+    // pribadi client dengan orang lain bukan urusan Sentinel, dan TIDAK BOLEH
+    // sampai ke LLM konsultasi.
+    if (urls.length === 0 && !docMsg) return;
+
+    const kunci = kunciDedup(sessionKey, msg.key.id);
+    if (kunci && pesanTeranalisis.has(kunci)) {
+      console.log(`[${sessionKey}] ⏭️  Pesan ${msg.key.id} sudah dianalisis — dilewati.`);
+      return;
+    }
+    // Ditandai SEBELUM await supaya dua event beruntun untuk id yang sama tidak
+    // lolos keduanya; dilepas lagi kalau Core gagal menerimanya.
+    tandaiTeranalisis(kunci);
+
+    let file_path = null;
+    try {
+      if (docMsg) file_path = await unduhKeKarantina(docMsg, sessionKey);
+      if (urls.length === 0 && !file_path) {
+        pesanTeranalisis.delete(kunci);
+        return;
+      }
+
+      let senderName =
+        contactsMap[jidPengirim] || msg.pushName || "User Tidak Diketahui";
+      if (dariGrup) {
+        let groupName = "Tidak Diketahui";
+        try {
+          groupName = (await sock.groupMetadata(remoteJid)).subject || groupName;
+        } catch (e) {}
+        senderName = `${senderName} di Grup '${groupName}'`;
+      }
+
+      logMsg("PANTAU", {
+        sesi: sessionKey,
+        sumber: dariGrup ? "grup" : "dm",
+        dari: ringkasJid(jidPengirim, { ...identitasSesi(sock), activeUsers }),
+        urls: urls.length,
+        berkas: file_path ? "ya" : "tidak",
+        msg: msg.key.id,
+      });
+
+      await axios.post(
+        SENTINEL_API_URL,
+        {
+          // Tujuan alert = pemilik akun yang dilindungi. Selalu DM, tidak
+          // pernah JID grup (kontrak §2.1).
+          sender_id: sessionKey,
+          platform: "whatsapp",
+          urls,
+          file_path,
+          original_sender: senderName,
+          original_message: text,
+          msg_id: msg.key.id,
+        },
+        { headers: { "X-API-Key": CORE_API_KEY }, timeout: 15000 },
+      );
+    } catch (err) {
+      // Core tidak menerima pekerjaan ini: jangan tandai selesai, supaya
+      // pengiriman ulang event yang sama masih bisa dianalisis.
+      pesanTeranalisis.delete(kunci);
+      if (file_path) fs.rm(file_path, { force: true }, () => {});
+      console.error(`[${sessionKey}] Error post ke Sentinel Core: ${err.message}`);
+    }
+  }
+
+  /**
+   * Jalur sesi GATEWAY (nomor bot): perintah, konsultasi, dan link yang
+   * dikirim client ke bot untuk dicek.
+   */
+  async function tanganiPesanGateway(msg) {
     const sender_id = msg.key.remoteJid;
     const isFromMe = msg.key.fromMe;
-    let text =
-      msg.message.conversation || msg.message.extendedTextMessage?.text || "";
+    const isi = bukaIsiPesan(msg.message);
+    let text = ambilTeksPesan(isi);
 
     // Log incoming messages di Gateway untuk debugging
     if (isGateway && text.trim()) {
@@ -1522,25 +2000,60 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
       // Bot utama menautkan SEMUA nomor client, jadi /stopSentinel bernomor
       // menghapus nomor itu; tanpa nomor berarti hentikan seluruh layanan.
       const args = text.trim().split(/\s+/);
-      const explicitNumber = args[1] ? args[1].replace(/\D/g, "") : null;
+      const explicitNumber = args[1] ? normalizePhoneNumber(args[1]) : null;
+
+      // 🔒 OTORISASI. Dulu SIAPA PUN yang mengirim chat ke nomor bot bisa
+      // mematikan perlindungan nomor orang lain (`/stopSentinel <nomor korban>`)
+      // atau me-logout bot utama (`/stopSentinel` tanpa nomor). Bagi penipu,
+      // itu cara termudah mematikan pelindung sasarannya sebelum menyerang.
+      //
+      //   - pemilik nomor bot (pesan `fromMe` dari HP bot) boleh keduanya;
+      //   - client hanya boleh menghentikan NOMORNYA SENDIRI.
+      const pemilikBot = isFromMe === true;
+      const angkaPeminta = String(sender_id || "").split(":")[0].split("@")[0];
+      const nomorPeminta = petaLid.get(angkaPeminta) || angkaPeminta;
+      const berhak = pemilikBot || (explicitNumber && nomorPeminta === explicitNumber);
+
+      if (!berhak) {
+        logMsg("STOP-DITOLAK", {
+          peminta: ringkasJid(sender_id, { ...identitasSesi(sock), activeUsers }),
+          target: explicitNumber || "(semua)",
+        });
+        await sendGatewayText(
+          {
+            jid: replyJid,
+            body: explicitNumber
+              ? `⛔ Anda hanya bisa menghentikan perlindungan untuk nomor Anda sendiri.`
+              : `⛔ Perintah ini hanya untuk pengelola SENTINEL. Untuk berhenti, ketik ` +
+                `*/stopSentinel <nomor Anda>*.`,
+          },
+          msg,
+          "notice stop ditolak",
+        );
+        return;
+      }
 
       if (explicitNumber) {
         activeUsers = activeUsers.filter((id) => id !== explicitNumber);
         saveActiveUsers(activeUsers);
-        sessions[explicitNumber]?.sock?.ev?.removeAllListeners("creds.update");
-        delete sessions[explicitNumber];
-
-        try {
-          await sock.sendMessage(
-            replyJid,
-            {
-              text: `❌ *Perlindungan SENTINEL Dinonaktifkan untuk ${explicitNumber}.*`,
-            },
-            { quoted: msg },
-          );
-        } catch (e) {
-          console.error("[Gateway] Send error:", e.message);
+        const jobTertunda = pairingJobs.get(explicitNumber);
+        if (jobTertunda) {
+          clearTimeout(jobTertunda.timer);
+          pairingJobs.delete(explicitNumber);
         }
+        await hentikanSesiClient(explicitNumber);
+
+        await sendGatewayText(
+          {
+            jid: replyJid,
+            body:
+              `❌ *Perlindungan SENTINEL Dinonaktifkan untuk ${explicitNumber}.*\n\n` +
+              `Perangkat tertaut SENTINEL sudah dicabut dari akun ini. Kalau masih ` +
+              `terlihat di *Setelan → Perangkat Tertaut*, hapus secara manual.`,
+          },
+          msg,
+          "konfirmasi stop",
+        );
         return;
       }
 
@@ -1554,6 +2067,11 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
       // client yang tertinggal setelah layanan dihentikan.
       for (const number of [...pairingJobs.keys()]) {
         cancelPairing(number, "stopSentinel-all");
+      }
+      // Sesi client yang SUDAH tertaut juga dicabut — tanpa ini socket mereka
+      // tetap hidup dan terus membaca akun client setelah "semua dihentikan".
+      for (const number of Object.keys(sessions)) {
+        if (number !== GATEWAY_KEY) await hentikanSesiClient(number);
       }
 
       try {
@@ -1578,8 +2096,10 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
       return;
     }
 
-    // THREAT DETECTION. Client tidak lagi punya socket sendiri, jadi bot utama
-    // yang memantau SEMUA chat yang masuk ke nomornya, bukan cuma self-chat.
+    // THREAT DETECTION — JALUR GATEWAY SAJA. Yang sampai di sini hanyalah chat
+    // ke NOMOR BOT (client yang meminta link dicek, atau konsultasi).
+    // Pemantauan pasif akun client (DM dari siapa pun, dan grup) TIDAK lewat
+    // sini — itu dikerjakan `tanganiPesanClient` di sesi client masing-masing.
     // Nomor yang dilaporkan adalah nomor client tertaut (dari activeUsers),
     // supaya Sentinel Core bisa merutekan alert ke pemilik yang benar.
     //
@@ -1988,9 +2508,8 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
     });
 
     const adaUrl = extractUrls(text).length > 0;
-    const adaDokumen = Boolean(
-      msg.message.documentMessage || msg.message.documentWithCaptionMessage,
-    );
+    const docMsgGateway = isi.documentMessage || null;
+    const adaDokumen = Boolean(docMsgGateway);
     const pesanDariBot = isFromMe === true && (adaUrl || adaDokumen);
 
     // Gerbang 2 (dedup msg_id): satu pesan hanya dianalisis SEKALI. Ini sabuk
@@ -1998,7 +2517,8 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
     // ulang event yang sama saat reconnect. Tanpa ini, satu pesan bisa diproses
     // berkali-kali dan tiap kali mengirim alert baru.
     const idPesan = msg.key?.id || null;
-    const sudahDianalisis = idPesan ? pesanTeranalisis.has(idPesan) : false;
+    const kunci = kunciDedup(sessionKey, idPesan);
+    const sudahDianalisis = kunci ? pesanTeranalisis.has(kunci) : false;
 
     if (pesanDariBot) {
       // Sengaja tidak dicatat sebagai log biasa — kalau tidak, setiap alert
@@ -2011,37 +2531,14 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
     } else {
       // Tandai SEBELUM memproses, bukan sesudah. Kalau ditandai sesudah, dua
       // event untuk id yang sama yang datang beruntun bisa lolos keduanya.
-      if (idPesan) {
-        pesanTeranalisis.add(idPesan);
-        // Batasi ukuran supaya tidak tumbuh tanpa batas selama bot hidup.
-        if (pesanTeranalisis.size > BATAS_INGATAN_PESAN) {
-          const palingLama = pesanTeranalisis.values().next().value;
-          pesanTeranalisis.delete(palingLama);
-        }
-      }
+      // Dilepas lagi kalau Core gagal menerima (lihat catch di bawah).
+      tandaiTeranalisis(kunci);
 
       let urls = extractUrls(text);
       let file_path = null;
 
-      if (
-        msg.message.documentMessage ||
-        msg.message.documentWithCaptionMessage
-      ) {
-        let docMsg =
-          msg.message.documentMessage ||
-          msg.message.documentWithCaptionMessage.message.documentMessage;
-        try {
-          const stream = await downloadContentFromMessage(docMsg, "document");
-          let buffer = Buffer.from([]);
-          for await (const chunk of stream) {
-            buffer = Buffer.concat([buffer, chunk]);
-          }
-          const fileName = docMsg.fileName || `temp_${Date.now()}.bin`;
-          file_path = path.join(__dirname, "..", fileName);
-          fs.writeFileSync(file_path, buffer);
-        } catch (err) {
-          console.error(`[${sessionKey}] Gagal mendownload file:`, err.message);
-        }
+      if (docMsgGateway) {
+        file_path = await unduhKeKarantina(docMsgGateway, sessionKey);
       }
 
       if (urls.length > 0 || file_path) {
@@ -2062,86 +2559,41 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
             }
           }
 
-          // Tujuan alert = NOMOR CLIENT, bukan `sessionKey`.
+          // Tujuan alert = NOMOR CLIENT yang mengirim link ini ke bot untuk
+          // dicek — BUKAN `sessionKey` (di sesi ini isinya literal "gateway",
+          // dan Core memakai `sender_id` sebagai tujuan kirim).
           //
-          // BUG yang diperbaiki di sini: `sessionKey` untuk bot utama bernilai
-          // literal "gateway" (lihat createSession(GATEWAY_KEY, true) di bawah),
-          // BUKAN nomor telepon. Sentinel Core memakai `sender_id` sebagai
-          // TUJUAN KIRIM (main.py: send_alert_to_user -> /api/send-message), jadi
-          // mengirim "gateway" membuat alert tidak pernah sampai ke siapa pun —
-          // sementara bot tetap menandai pesan client READ, sehingga terlihat
-          // seperti sudah diproses padahal alertnya hilang.
+          // Urutan: identitas yang dikenali PERSIS dulu (terjemahan LID, lalu
+          // nomor telepon lawan bicara), baru "hanya satu client tertaut".
+          // Versi lama memakai `activeUsers.find(u => sender_id.includes(u))`
+          // sehingga hasilnya bergantung pada urutan daftar dan gagal untuk LID.
           //
-          // Aturan pemilihan (keputusan user): kalau client tertaut HANYA SATU,
-          // tidak ada ambiguitas — pakai nomor itu. Kalau lebih dari satu, kita
-          // TIDAK menebak: menebak berarti mengirim ancaman milik orang lain ke
-          // nomor yang salah. Lebih baik tidak mengirim dan mencatatnya di log.
-          //
-          // 🔴 KECUALI DI GRUP. "Cuma satu client tertaut" BUKAN alasan untuk
-          // menyimpulkan pesan grup miliknya.
-          //
-          // Pesan grup yang sampai ke bot MEMBUKTIKAN client ada di grup itu —
-          // tapi kalau bot memantau satu client saja, bukti itu tidak
-          // membedakan apa-apa, dan justru di situlah tebakan jadi paling
-          // berbahaya: satu-satunya client tertaut menerima SELURUH ancaman
-          // dari SEMUA grupnya, termasuk grup yang tidak ada hubungannya
-          // dengan client itu. Peringatan palsu seperti itu adalah cara
-          // tercepat membuat orang berhenti mempercayai peringatan yang benar.
-          //
-          // Jadi di grup kita tidak menebak — kecuali pengirimnya sendiri
-          // client tertaut, yang bisa dikenali PERSIS (nomor telepon atau
-          // LID-nya). Di luar itu, cukup dicatat.
+          // Grup TIDAK dilayani di sesi gateway: bot bukan anggota grup client,
+          // dan pesan grup milik client sudah dipantau oleh sesi client-nya
+          // sendiri (tanganiPesanClient). Grup yang menambahkan bot secara
+          // sengaja tidak punya pemilik perlindungan yang jelas.
+          const angkaAktif = activeUsers.map((u) => String(u).replace(/\D/g, ""));
           let reportTarget = null;
-          if (dariGrup) {
-            const p = String(msg.key?.participant || "");
-            const pTanpaDevice = p.split(":")[0];
-            const pAngka = pTanpaDevice.split("@")[0];
-            const nomorPengirim = petaLid.get(pTanpaDevice) || null;
-
-            reportTarget =
-              activeUsers.find((u) => {
-                const angkaU = String(u).replace(/\D/g, "");
-                return (
-                  angkaU &&
-                  (nomorPengirim === angkaU ||
-                    pAngka === angkaU ||
-                    (pTanpaDevice && pTanpaDevice.includes(angkaU)))
-                );
-              }) || null;
-
-            if (!reportTarget) {
-              console.log(
-                `[${sessionKey}] ℹ️  Link/file di grup '${groupName}' dari ` +
-                  `pengirim yang bukan client tertaut — dianalisis TIDAK ` +
-                  `dilakukan, karena tidak ada nomor yang berhak menerima ` +
-                  `alertnya.`,
-              );
+          if (!dariGrup) {
+            if (nomorDariLid && angkaAktif.includes(nomorDariLid)) {
+              reportTarget = nomorDariLid;
+            } else if (angkaAktif.includes(angkaLawan)) {
+              reportTarget = angkaLawan;
+            } else if (chatDenganBot && angkaAktif.length === 1) {
+              // Self-chat nomor bot: hanya tidak ambigu kalau client cuma satu.
+              reportTarget = angkaAktif[0];
             }
-          } else if (activeUsers.length === 1) {
-            reportTarget = activeUsers[0];
-          } else if (activeUsers.length > 1) {
-            const cocok = activeUsers.find(
-              (u) => u && (sender_id.includes(u) || String(u) === sessionKey),
-            );
-            reportTarget = cocok || null;
           }
 
           if (!reportTarget) {
             console.warn(
               `[${sessionKey}] ⚠️  Link/file terdeteksi dari ${senderName}, ` +
                 `TAPI tujuan alert tidak dapat ditentukan ` +
-                `(client tertaut: ${activeUsers.length}). ` +
-                `Tidak dikirim ke Core — laporannya akan hilang tanpa jejak ` +
-                `kalau diteruskan dengan sender_id yang salah.`,
+                `(${dariGrup ? "pesan grup di sesi gateway" : `client tertaut: ${activeUsers.length}`}). ` +
+                `Tidak dikirim ke Core.`,
             );
-          } else if (dariGrup && ingatanGrup.has(sender_id)) {
-            // Satu percakapan grup = paling banyak satu laporan per 30 detik.
-            // Tanpa ini, satu link berbahaya yang dikirim ke grup berisi lima
-            // client tertaut menghasilkan lima laporan identik.
-            console.log(
-              `[${sessionKey}] ⏭️  Link/file di grup '${groupName}' dilewati — ` +
-                `grup ini baru saja dilaporkan (jeda ${INGATAN_GRUP_MS / 1000}s).`,
-            );
+            pesanTeranalisis.delete(kunci);
+            if (file_path) fs.rm(file_path, { force: true }, () => {});
           } else {
             console.log(
               `[${sessionKey}] Terdeteksi link/file dari: ${senderName} ` +
@@ -2157,11 +2609,15 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
                 file_path: file_path,
                 original_sender: senderName,
                 original_message: text,
+                msg_id: idPesan,
               },
-              { headers: { "X-API-Key": CORE_API_KEY } },
+              { headers: { "X-API-Key": CORE_API_KEY }, timeout: 15000 },
             );
           }
         } catch (err) {
+          // Core tidak menerima pekerjaan ini: jangan tandai selesai.
+          pesanTeranalisis.delete(kunci);
+          if (file_path) fs.rm(file_path, { force: true }, () => {});
           console.error(
             `[${sessionKey}] Error post ke Sentinel Core:`,
             err.message,
@@ -2200,23 +2656,9 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
         // obrolan orang lain akan muncul sebagai DM tak diminta dari nomor
         // client. Lebih baik tidak ada balasan sama sekali.
         const diGrup = dariGrup;
-        const groupJid = diGrup ? sender_id : null;
-
-        // Menandai JID GRUP supaya pesan yang sama dari grup yang sama — yang
-        // sering dipancarkan ulang saat reconnect — tidak dianalisis berkali-kali.
-        //
-        // Ini juga penutup bug lama: ingatan di bawah dulu hanya menyimpan
-        // `msg_id`, dan **id pesan berumur pendek**. Saat bot reconnect dan
-        // Baileys memancarkan ulang pesan lama, id-nya tidak lagi ada di
-        // ingatan, jadi alert yang sama terkirim lagi. Bot utama memang sering
-        // reconnect, jadi ini bukan kejadian langka.
-        if (groupJid) {
-          if (ingatanGrup.has(groupJid)) clearTimeout(ingatanGrup.get(groupJid));
-          ingatanGrup.set(
-            groupJid,
-            setTimeout(() => ingatanGrup.delete(groupJid), INGATAN_GRUP_MS),
-          );
-        }
+        // (Dulu di sini `ingatanGrup` diisi oleh setiap obrolan teks grup, dan
+        // itu menahan pemindaian link di grup yang sama selama 30 detik. Sudah
+        // dihapus — lihat komentar di `pesanTeranalisis`.)
 
         // sender_id yang dikirim ke Core adalah TUJUAN BALASAN (Core memakainya
         // di send_alert_to_user), jadi harus nomor client — bukan JID bot
@@ -2345,7 +2787,7 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
       }
     }
     // } <- penutup Gerbang 1/2 di atas sudah menutup blok THREAT DETECTION
-  });
+  }
 }
 
 // 3. API Webhook dari Sentinel Core
@@ -2415,6 +2857,72 @@ app.post("/api/send-message", authenticateApiKey, async (req, res) => {
   }
 });
 
+/**
+ * Hidupkan kembali sesi setiap client aktif dari kredensial yang tersimpan.
+ *
+ * ==================== KENAPA INI HARUS ADA ====================
+ *
+ * Pemantauan pasif hanya berjalan lewat socket MILIK CLIENT — bot utama tidak
+ * pernah melihat DM atau grup client. Dulu startup hanya membuat sesi gateway,
+ * jadi setiap restart/deploy/crash mematikan seluruh pemantauan secara
+ * senyap: chatbot tetap menjawab, HP client tetap menampilkan perangkat
+ * tertaut, tapi tidak ada satu pun link yang dipindai.
+ *
+ * Dijeda beberapa detik per sesi: membuka banyak koneksi sekaligus dari IP
+ * yang sama memancing 428/429 dari WhatsApp.
+ */
+const JEDA_PEMULIHAN_MS = 3000;
+
+function pulihkanSesiClient() {
+  let urutan = 0;
+  for (const nomor of activeUsers) {
+    const credsPath = path.join(__dirname, `auth_info_baileys_${nomor}`, "creds.json");
+    let tertaut = false;
+    try {
+      tertaut = Boolean(JSON.parse(fs.readFileSync(credsPath, "utf8"))?.me?.id);
+    } catch (e) {}
+
+    if (!tertaut) {
+      // Tidak dihapus dari activeUsers secara otomatis: kredensial yang
+      // hilang bisa karena disk/permission, bukan karena client berhenti.
+      // Tapi harus TERLIHAT — ini client yang mengira dirinya terlindungi.
+      console.warn(
+        `[Init] ⚠️  Client ${nomor} terdaftar aktif tapi kredensialnya tidak ada ` +
+          `— TIDAK dipantau. Minta client menjalankan /startSentinel ${nomor} lagi.`,
+      );
+      statusSesi[nomor] = {
+        koneksi: "tanpa-kredensial",
+        kodeTerakhir: null,
+        sejak: new Date().toISOString(),
+      };
+      continue;
+    }
+
+    const jeda = JEDA_PEMULIHAN_MS * ++urutan;
+    console.log(`[Init] Memulihkan sesi client ${nomor} dalam ${jeda / 1000} detik...`);
+    setTimeout(() => {
+      // Bisa saja dihentikan (/stopSentinel) selama menunggu giliran.
+      if (activeUsers.includes(nomor) && !sessions[nomor]) {
+        createSession(nomor, false).catch((err) =>
+          console.error(`[Init] ❌ Gagal memulihkan sesi ${nomor}: ${err.message}`),
+        );
+      }
+    }, jeda);
+  }
+}
+
+// Status pemantauan per akun. Dilindungi API key: daftar nomor client adalah
+// data pribadi.
+app.get("/api/sessions", authenticateApiKey, (req, res) => {
+  const daftar = [GATEWAY_KEY, ...activeUsers].map((kunci) => ({
+    sesi: kunci,
+    peran: kunci === GATEWAY_KEY ? "gateway" : "client",
+    socketAda: Boolean(sessions[kunci]?.sock),
+    ...(statusSesi[kunci] || { koneksi: "belum-dimulai" }),
+  }));
+  res.send({ sesi: daftar });
+});
+
 async function startServer() {
   console.log("================================================");
   console.log("  SENTINEL THREAT GATEWAY - WhatsApp Module");
@@ -2452,8 +2960,6 @@ async function startServer() {
       .join(", ")}...`,
   );
 
-  // Hanya bot utama yang berjalan. Client tidak lagi dijalankan sebagai sesi
-  // Baileys terpisah — mereka menautkan nomornya ke bot utama.
   const gatewayFolder = path.join(__dirname, "auth_info_baileys");
   if (!fs.existsSync(path.join(gatewayFolder, "creds.json"))) {
     console.log("[Init] ⚠️  Bot utama belum tertaut.");
@@ -2465,6 +2971,7 @@ async function startServer() {
     );
   }
   createSession(GATEWAY_KEY, true);
+  pulihkanSesiClient();
 
   const PORT = 3000;
   app.listen(PORT, () => {
