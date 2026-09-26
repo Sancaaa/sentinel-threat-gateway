@@ -95,6 +95,99 @@ function logPair(event, fields = {}) {
 }
 
 /**
+ * Ringkas JID menjadi bentuk yang bisa dibaca manusia dalam satu baris.
+ *
+ * Kenapa perlu: log lama menampilkan `lawan: 170184371384339` — angka yang
+ * tidak memberi tahu apa pun. Pembaca tidak bisa membedakan apakah itu
+ * nomor bot, nomor client, atau orang asing; dan tanpa tahu itu, pertanyaan
+ * "kenapa pesan saya ditolak?" tidak bisa dijawab dari log.
+ *
+ * Yang dikembalikan menyebut JENISNYA sekaligus angkanya:
+ *   `bot(gateway)`        → nomor bot utama sendiri
+ *   `client(6285253628320)` → nomor client yang tertaut
+ *   `grup(231391430234306)` → grup
+ *   `asing(170184371384339)` → bukan keduanya
+ *
+ * Bentuk `@lid` dan `@s.whatsapp.net` sengaja DISAMAKAN: WhatsApp memigrasi
+ * sebagian akun ke LID, jadi orang yang sama bisa muncul dalam dua bentuk.
+ * Membiarkan keduanya tampil berbeda justru mengembalikan kebingungan yang
+ * sedang kita hapus.
+ */
+function ringkasJid(jid, { nomorBot = null, lidBot = null, activeUsers = [] } = {}) {
+  if (!jid) return "(tidak ada)";
+
+  const angka = String(jid).split("@")[0].split(":")[0];
+  const jenis = jid.endsWith("@g.us")
+    ? "grup"
+    : jid.endsWith("@broadcast") || jid.startsWith("status@")
+      ? "status"
+      : null;
+  if (jenis) return `${jenis}(${angka})`;
+
+  // ⚠️  URUTANNYA PENTING: cek LID dulu, baru nomor telepon.
+  //
+  // WhatsApp memigrasi sebagian akun ke LID — pengenal yang TIDAK memuat
+  // nomor telepon sama sekali. Client 5859 punya DUA identitas sekaligus:
+  //
+  //     me.id  = 6281236405859@s.whatsapp.net     (nomor telepon)
+  //     me.lid = 136747530891451@lid              (LID)
+  //
+  // Keduanya orang yang SAMA. Kalau `me.lid` tidak ikut dikenali, pesan dari
+  // client sendiri akan terbaca sebagai orang asing — dan itulah yang
+  // membuat log lama menyesatkan: `lawan: 136747530891451` tampak seperti
+  // penyusup, padahal itu client tertaut.
+  // ⚠️  Labelnya "nomor sesi ini", BUKAN "bot".
+  //
+  // Di sesi gateway, angka ini memang nomor bot. Tapi di sesi client, angka
+  // ini adalah nomor CLIENT itu sendiri — dan menyebutnya "bot" di log akan
+  // menyesatkan persis seperti `lawan: <angka>` yang sedang kita perbaiki.
+  // Yang penting bagi pembaca: "ini nomor sesi yang menangani pesan", apa pun
+  // perannya.
+  if (lidBot && angka === lidBot) return "sesi-ini";
+  if (nomorBot && angka === nomorBot) return "sesi-ini";
+
+  const client = activeUsers.find((u) => String(u).replace(/\D/g, "") === angka);
+  if (client) return `client(${angka})`;
+
+  return `asing(${angka})`;
+}
+
+/**
+ * Kumpulkan semua bentuk pengenal milik sesi yang sedang berjalan.
+ *
+ * Dipakai supaya setiap baris log bisa menjawab "ini bot atau bukan" tanpa
+ * memanggil ulang `sock.user` di puluhan tempat. `lid` diambil dari creds
+ * karena `sock.user.id` hanya memuat bentuk nomor telepon.
+ */
+function identitasSesi(sock) {
+  return {
+    nomorBot: (sock?.user?.id || "").split(":")[0].split("@")[0] || null,
+    lidBot: (sock?.authState?.creds?.me?.lid || "").split(":")[0].split("@")[0] || null,
+  };
+}
+
+/**
+ * Log terstruktur untuk ROUTING PESAN — satu baris, menjawab
+ * "pesan ini dari siapa ke siapa, dan kenapa diproses/ditolak".
+ *
+ * Kenapa helper ini ada: menelusuri kenapa chat tidak dibalas sebelumnya
+ * menghabiskan berjam-jam karena log hanya menyebut `lawan: <angka>` tanpa
+ * konteks. Kita sempat salah menyimpulkan bahwa masalahnya pairing dan
+ * kredensial, padahal yang terjadi adalah Gerbang 0 menolak pesan itu di
+ * sesi yang salah. Semua itu terlihat dalam satu detik kalau lognya
+ * menyebut dari= / ke= / sesi=.
+ *
+ * Format `[MSG]` sengaja dipisah dari `[PAIR]` supaya `grep '\[MSG'` dan
+ * `grep '\[PAIR'` bisa dipakai terpisah.
+ */
+function logMsg(event, fields = {}) {
+  const parts = Object.entries(fields)
+    .filter(([, v]) => v !== undefined && v !== null && v !== "")
+    .map(([k, v]) => `${k}=${typeof v === "object" ? JSON.stringify(v) : v}`);
+  console.log(`[MSG  ${ts()}] ${event}${parts.length ? " | " + parts.join(" | ") : ""}`);
+}
+
+/**
  * Logger untuk Baileys. Pino tidak boleh di-spread (metode internalnya hilang),
  * jadi kita pakai pino langsung dan menambahkan tag sesi lewat opsi `base`.
  *
@@ -1183,15 +1276,39 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
     if (bukanChatDenganBot) {
       // Diringkas: satu baris per pesan, TANPA isi pesan. Log yang memuat isi
       // percakapan pribadi hanya memindahkan kebocoran dari LLM ke berkas log.
-      console.log(
-        `[${sessionKey}] ⏭️  Dilewati — ${alasanTolak} ` +
-          `(lawan: ${angkaLawan || "?"}). Bukan chat dengan bot.`,
-      );
+      //
+      // ⚠️  TAPI "tanpa isi pesan" BUKAN "tanpa konteks". Versi sebelumnya
+      // hanya menulis `lawan: <angka>`, dan angka itu tidak bisa dibaca: kita
+      // tidak tahu apakah lawannya nomor bot, nomor client, atau orang asing.
+      // Akibatnya kita sempat menyimpulkan masalahnya pairing, padahal Gerbang
+      // 0 sedang menolak pesan yang seharusnya lolos. Sekarang dari=/ke=
+      // ditulis lengkap dengan JENISNYA, dan isi pesan tetap tidak pernah
+      // ditulis.
+      logMsg("DITOLAK", {
+        sebab: alasanTolak || "tidak diketahui",
+        sesi: sessionKey,
+        peran: isGateway ? "gateway" : "client",
+        dari: ringkasJid(sender_id, { ...identitasSesi(sock), activeUsers }),
+        ke: ringkasJid(jidLawan, { ...identitasSesi(sock), activeUsers }),
+        fromMe: isFromMe,
+      });
       return;
     }
     // ============================================================
     // Lulus Gerbang 0: ini pasti chat antara client dan bot.
     // ============================================================
+    //
+    // Dicatat juga. Tanpa baris ini, "pesan ditolak" dan "pesan lolos tapi
+    // tidak menghasilkan apa-apa" terlihat sama saja di log — dua keadaan
+    // yang sangat berbeda dan butuh penanganan berbeda.
+    logMsg("LOLOS", {
+      sesi: sessionKey,
+      peran: isGateway ? "gateway" : "client",
+      dari: ringkasJid(sender_id, { ...identitasSesi(sock), activeUsers }),
+      ke: ringkasJid(jidLawan, { ...identitasSesi(sock), activeUsers }),
+      fromMe: isFromMe,
+      adaTeks: text.trim() ? "ya" : "tidak",
+    });
 
     const adaUrl = extractUrls(text).length > 0;
     const adaDokumen = Boolean(
