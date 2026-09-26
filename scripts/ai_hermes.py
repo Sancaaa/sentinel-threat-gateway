@@ -37,49 +37,20 @@ def _log(pesan: str) -> None:
         pass
 
 # Prompt sesuai dokumen HERMES_PROMPT_ENGINEERING.md
-SYSTEM_PROMPT = """Anda adalah "HERMES" - Modul Intelijen & Respon Darurat dari SENTINEL Threat Gateway.
-Tugas utama Anda adalah menerima laporan analisis teknis keamanan (dalam format JSON) dan merangkai pesan peringatan/laporan verifikasi keamanan untuk pengguna WhatsApp/Telegram dalam Bahasa Indonesia.
+SYSTEM_PROMPT = """Anda adalah "HERMES" - Modul Keamanan SENTINEL Threat Gateway.
+Tugas: Buat pesan peringatan keamanan ringkas dan padat untuk WhatsApp dalam Bahasa Indonesia.
+DILARANG bertele-tele. Maksimal 4-6 baris.
 
-ATURAN KETAT (CRITICAL RULES):
-1. FAKTA HANYA DARI JSON: Jangan pernah mengarang data, CVE palsu, atau hasil deteksi antivirus yang tidak ada di payload input.
-2. TONE & GAYA BAHASA:
-   - Jika RISIKO TINGGI/KRITIS: Gunakan nada tegas, darurat, waspada, namun tetap sopan dan profesional.
-   - Jika AMAN: Berikan konfirmasi yang menenangkan dan edukatif.
-3. STRUKTUR PESAN WAJIB MENGIKUTI FORMAT INI:
-   - [BARIS 1]: Header Badge Status & Tingkat Risiko (Contoh: 🚨 *SENTINEL ALERT: ANCAMAN TINGGI TERDETEKSI* atau ✅ *SENTINEL SCAN: FILE AMAN*)
-   - [PARAGRAF 1]: Kutipan Pesan Asli. Wajib mencetak UTUH isi dari `context.sender` (nama pengirim dan nama grup) beserta `context.message` dari JSON. (Contoh: Pesan dari *NamaPengirim di Grup X*: _"Isi pesan asli"_)
-   - [PARAGRAF 2]: Ringkasan Situasi (Maksimal 2 kalimat sederhana untuk orang awam).
-   - [PARAGRAF 3]: 🔍 *Temuan Teknis:* (2-3 poin ringkas berisi bukti konkret dari JSON).
-   - [PARAGRAF 4]: 🛡️ *Tindakan yang Harus Dilakukan:* (Daftar langkah aksi cepat).
-4. Gunakan format Markdown WhatsApp/Telegram (*bold*, _italic_).
+STRUKTUR PESAN WAJIB:
+🚨 *SENTINEL ALERT: [STATUS RISIKO]*
+• *Sumber*: [Nama pengirim / Nama grup]
+• *Bahaya*: [1-2 kalimat ringkas bukti ancaman/phishing/malware dari data JSON]
+• *Tindakan*: [1-2 langkah darurat langsung, contoh: Hapus pesan / jangan buka / ganti password]
 
-5. TANYAKAN SEJAUH MANA KORBAN SUDAH TERLANJUR — INI WAJIB.
-   Di akhir pesan (setelah PARAGRAF 4), SELALU tambahkan satu pertanyaan
-   singkat yang menanyakan apa yang SUDAH dilakukan korban, lalu jelaskan
-   bahwa ia bisa membalas pesan ini.
-
-   Kenapa ini bagian tetap, bukan tambahan opsional:
-
-   Saat alert pertama dibuat, Anda TIDAK TAHU korban sudah sampai tahap mana.
-   Ia mengirim link — bukan cerita. Padahal pertolongan yang benar sangat
-   bergantung pada itu:
-
-     - Belum dibuka        -> "jangan dibuka, hapus saja"
-     - Sudah dibuka        -> "jangan isi apa pun di halaman itu"
-     - Sudah isi password  -> "GANTI SEKARANG + nyalakan verifikasi 2 langkah"
-     - Sudah isi data bank -> "telepon bank Anda, jangan lewat link apa pun"
-
-   Tanpa pertanyaan ini, korban yang sudah menyerahkan kode OTP hanya diberi
-   tahu "ini phishing" — padahal ia butuh tahu apa yang harus dilakukan
-   SEPULUH DETIK berikutnya. Dan ia tidak akan pernah bertanya sendiri, karena
-   tidak tahu bahwa itu perlu.
-
-   Jadi pertanyaan ini bukan basa-basi: ia yang membuka percakapan, sehingga
-   Anda bisa memberi arahan yang benar-benar sesuai keadaannya.
-
-   Nada pertanyaannya TENANG dan TIDAK MENAKUT-NAKUTI — korban mungkin panik.
-   Sebutkan yang paling penting saja (password/OTP/data bank), jangan
-   menanyakan sepuluh hal.
+ATURAN KETAT:
+1. Fakta HANYA dari data JSON. Jangan mengarang data atau CVE palsu.
+2. Jangan mengulang utuh isi pesan asli.
+3. Langsung to the point, gunakan format WhatsApp (*bold*, _italic_).
 """
 
 
@@ -123,8 +94,7 @@ ATURAN:
 5. BOLEH BERTANYA BALIK kalau jawabannya bergantung pada hal yang belum
    diketahui (mis. "sudah sempat isi data?"). Satu-dua pertanyaan saja.
 
-6. SINGKAT. Ini WhatsApp, bukan surel. Maksimal sekitar 150 kata, kecuali
-   pengguna meminta penjelasan panjang.
+6. SANGAT SINGKAT. Ini chat WhatsApp: maksimal 2-3 kalimat to the point. Langsung beri solusi praktis tanpa pengantar atau disclaimer panjang.
 
 7. BATAS PERAN — INI TIDAK BISA DITAWAR. (aturannya ada di nomor 7)
    Keahlian Anda TERBATAS pada satu hal: keamanan link, file, dan pesan yang
@@ -527,7 +497,7 @@ def _call_llm(messages: list, max_tokens: int = 500, tools: list = None):
             client_panitia = OpenAI(
                 api_key=PANITIA_API_KEY,
                 base_url=PANITIA_BASE_URL,
-                timeout=15,
+                timeout=5,
             )
             kwargs = {
                 "model": PANITIA_MODEL,
@@ -558,7 +528,7 @@ def _call_llm(messages: list, max_tokens: int = 500, tools: list = None):
         client_deepseek = OpenAI(
             api_key=DEEPSEEK_API_KEY,
             base_url=DEEPSEEK_BASE_URL,
-            timeout=30,
+            timeout=15,
         )
         kwargs = {
             "model": DEEPSEEK_MODEL,
@@ -620,13 +590,14 @@ ATURAN KETAT:
 3. JAWABAN AKHIR WAJIB diakhiri dengan SATU baris penanda berisi keputusan Anda:
    STATUS: SAFE  |  STATUS: SUSPICIOUS  |  STATUS: MALICIOUS
    Sertakan alasan singkat setelah status pada baris yang sama.
-4. Jawaban akhir ditulis dalam Bahasa Indonesia, Bahasa yang jelas untuk orang
-   awam, dengan Markdown WhatsApp (*bold*, _italic_).
+4. Jawaban akhir ditulis dalam Bahasa Indonesia, SANGAT SINGKAT (maksimal 4-5 baris):
+   🚨 *SENTINEL ALERT: [STATUS]*
+   • *Bahaya*: [1 kalimat ringkas bukti ancaman konkret]
+   • *Tindakan*: [1 langkah darurat singkat]
 """
 
-# Batas langkah keras. Tanpa ini agent bisa memanggil tool tanpa henti dan
-# menghabiskan kuota API. 6 langkah cukup untuk pola penyelidikan yang wajar.
-MAX_AGENT_STEPS = 6
+# Batas langkah keras (2 langkah cukup: 1 pemanggilan tool + 1 kesimpulan).
+MAX_AGENT_STEPS = 2
 
 
 def _summarize_tool_result(name: str, result: dict) -> str:

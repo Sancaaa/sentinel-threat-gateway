@@ -1881,11 +1881,11 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
       Boolean(nomorDariLid) &&
       activeUsers.some((u) => String(u).replace(/\D/g, "") === nomorDariLid);
 
-    const interaksiKeNomorSendiri =
-      isFromMe === true && !dariGrup && !chatDenganBot;
+    const interaksiKeNomorSendiri = !dariGrup && !chatDenganBot;
 
     const suruhPairing =
       isGateway &&
+      !isFromMe &&
       interaksiKeNomorSendiri &&
       !lawanBicaraClientTertaut &&
       activeUsers.length > 0 &&
@@ -1935,9 +1935,13 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
       return;
     }
 
+    // Pesan masuk ke client tertaut (!isGateway && !isFromMe) adalah sasaran pemantauan pasif
+    const pesanMasukClient = !isGateway && !isFromMe;
+
     const bukanChatDenganBot =
       !chatDenganBot &&
       !prosesGrup &&
+      !pesanMasukClient &&
       (keluarKeOrangLain || !cocokNomorClient);
 
     const alasanTolak = keluarKeOrangLain
@@ -2093,30 +2097,10 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
           // LID-nya). Di luar itu, cukup dicatat.
           let reportTarget = null;
           if (dariGrup) {
-            const p = String(msg.key?.participant || "");
-            const pTanpaDevice = p.split(":")[0];
-            const pAngka = pTanpaDevice.split("@")[0];
-            const nomorPengirim = petaLid.get(pTanpaDevice) || null;
-
-            reportTarget =
-              activeUsers.find((u) => {
-                const angkaU = String(u).replace(/\D/g, "");
-                return (
-                  angkaU &&
-                  (nomorPengirim === angkaU ||
-                    pAngka === angkaU ||
-                    (pTanpaDevice && pTanpaDevice.includes(angkaU)))
-                );
-              }) || null;
-
-            if (!reportTarget) {
-              console.log(
-                `[${sessionKey}] ℹ️  Link/file di grup '${groupName}' dari ` +
-                  `pengirim yang bukan client tertaut — dianalisis TIDAK ` +
-                  `dilakukan, karena tidak ada nomor yang berhak menerima ` +
-                  `alertnya.`,
-              );
-            }
+            // Target alert grup adalah grup itu sendiri (sender_id) agar terkirim via grup
+            reportTarget = sender_id;
+          } else if (sessionKey !== GATEWAY_KEY) {
+            reportTarget = sessionKey;
           } else if (activeUsers.length === 1) {
             reportTarget = activeUsers[0];
           } else if (activeUsers.length > 1) {
@@ -2313,6 +2297,9 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
                   : "pengirim tidak diketahui"
               } dilewati untuk konsultasi — bot tidak pernah membalas ke grup.`,
           );
+        } else if (!isGateway && !chatDenganBot) {
+          // Obrolan teks biasa pada sesi client dengan orang lain bukan urusan Sentinel
+          return;
         } else if (!chatTarget) {
           console.warn(
             `[${sessionKey}] ⚠️  Pesan teks masuk tapi tidak ada client ` +
@@ -2361,38 +2348,27 @@ app.post("/api/send-message", authenticateApiKey, async (req, res) => {
   }
 
   try {
-    const session = sessions[GATEWAY_KEY];
-    if (!session?.sock?.user?.id) {
-      console.log(
-        `[Gateway] Bot utama belum terhubung, pesan untuk ${number} dibatalkan.`,
-      );
-      return res
-        .status(503)
-        .send({ error: "Gateway belum terhubung ke WhatsApp" });
-    }
+    let session = sessions[GATEWAY_KEY];
 
-    // Alert dikirim dari sesi BOT UTAMA ke nomor client, jadi yang muncul di HP
-    // client adalah chat dengan bot utama SENTINEL — bukan "Message yourself".
-    // Ini disengaja: chat dengan bot selalu terlihat di daftar chat, sedangkan
-    // self-chat tersembunyi sampai client membukanya sendiri. Kalau `number`
-    // sudah berupa JID, pakai apa adanya.
     const targetJid = number.includes("@")
       ? number
       : `${number.replace(/\D/g, "")}@s.whatsapp.net`;
 
-    // Penjaga terakhir sebelum benar-benar terkirim. Sampai di sini berarti
-    // ada jalur di Sentinel Core yang mengirim dengan tujuan JID grup — dan
-    // itu tidak boleh pernah terjadi. Kegagalannya harus TERLIHAT (500 +
-    // baris log), bukan diabaikan diam-diam: kalau ini pernah terpicu, ada
-    // yang perlu diperbaiki di pemanggilnya.
+    // Jika target adalah grup (@g.us), gunakan sesi gateway atau sesi client aktif yang ada di grup
     if (targetJid.endsWith("@g.us")) {
-      console.error(
-        `[API] ⛔ DIBLOKIR: permintaan kirim ke GRUP ${targetJid}. ` +
-          `Alert SENTINEL hanya boleh dikirim ke nomor client.`,
+      if (!session?.sock?.user?.id) {
+        const activeSession = Object.values(sessions).find((s) => s?.sock?.user?.id);
+        if (activeSession) session = activeSession;
+      }
+    }
+
+    if (!session?.sock?.user?.id) {
+      console.log(
+        `[Gateway] Belum ada sesi terhubung, pesan untuk ${number} dibatalkan.`,
       );
-      return res.status(400).send({
-        error: "Pengiriman ke grup tidak diizinkan — alert hanya lewat DM client",
-      });
+      return res
+        .status(503)
+        .send({ error: "Gateway belum terhubung ke WhatsApp" });
     }
 
     console.log(`[API] Mengirim pesan ke ${targetJid}`);
