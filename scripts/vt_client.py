@@ -154,7 +154,18 @@ def upload_and_scan_file_vt(file_path: str, api_key: Optional[str] = None) -> Di
 
     if response.status_code in (200, 201):
         analysis_data = response.json().get("data", {})
-        return {"status": "SUCCESS", "checked": True, **analysis_data}
+        # ⚠️  `checked` HARUS False di sini.
+        #
+        # Respons unggah hanya TANDA TERIMA (`{"id": ..., "type": "analysis"}`),
+        # bukan hasil pindai. Dulu nilainya `checked: True`, dan main.py membaca
+        # `positives` yang tidak ada sebagai 0 — lalu mencetak "VirusTotal:
+        # bersih di semua mesin" untuk berkas yang BELUM dianalisis. Akibatnya
+        # APK berbahaya yang masih baru (belum dikenal VT), modus paling umum,
+        # justru yang paling mungkin lolos.
+        #
+        # Hasil sebenarnya diambil lewat `get_analysis_vt(analysis_id)`.
+        return {"status": "SUCCESS", "checked": False, "pending": True,
+                "analysis_id": analysis_data.get("id"), **analysis_data}
 
     return {
         "status": "ERROR",
@@ -162,3 +173,43 @@ def upload_and_scan_file_vt(file_path: str, api_key: Optional[str] = None) -> Di
         "http_status": response.status_code,
         "error": _pesan_kegagalan(response.status_code),
     }
+
+
+def get_analysis_vt(analysis_id: str, api_key: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Ambil hasil analisis dari unggahan sebelumnya. Tiga keadaan, sama seperti
+    fungsi lain di berkas ini, dan TIDAK PERNAH melempar:
+
+      checked=True,  completed=True   -> hasil final: `positives`, `suspicious`
+      checked=True,  completed=False  -> masih antre/berjalan di VirusTotal
+      checked=False                   -> TIDAK bisa diperiksa (key/kuota/jaringan)
+    """
+    api_key = api_key or os.getenv("VIRUSTOTAL_API_KEY", "")
+    if not api_key:
+        return {"status": "SKIPPED", "checked": False,
+                "error": "VIRUSTOTAL_API_KEY tidak diset."}
+    if not analysis_id:
+        return {"status": "ERROR", "checked": False, "error": "analysis_id kosong"}
+
+    try:
+        response = requests.get(f"{VT_BASE_URL}/analyses/{analysis_id}",
+                                headers={"x-apikey": api_key, "Accept": "application/json"},
+                                timeout=10)
+    except Exception as e:
+        pesan = str(e).replace(api_key, "***")
+        return {"status": "ERROR", "checked": False,
+                "error": f"VirusTotal tidak bisa dihubungi — {pesan[:200]}"}
+
+    if response.status_code != 200:
+        return {"status": "ERROR", "checked": False,
+                "http_status": response.status_code,
+                "error": _pesan_kegagalan(response.status_code)}
+
+    attr = (response.json().get("data") or {}).get("attributes") or {}
+    stats = attr.get("stats") or {}
+    selesai = attr.get("status") == "completed"
+    hasil = {"status": "SUCCESS", "checked": True, "completed": selesai}
+    if selesai:
+        hasil["positives"] = int(stats.get("malicious", 0) or 0)
+        hasil["suspicious"] = int(stats.get("suspicious", 0) or 0)
+    return hasil

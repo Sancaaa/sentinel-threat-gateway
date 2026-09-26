@@ -1,6 +1,8 @@
 import os
 import uuid
+import time
 import logging
+import threading
 import traceback
 import requests
 from dotenv import load_dotenv
@@ -11,19 +13,21 @@ from typing import Optional
 from pydantic import BaseModel, field_validator
 from typing import List
 
-from scripts.pdf_link_extractor import periksa_pdf
-from scripts.vt_client import check_file_hash_vt, upload_and_scan_file_vt
+from scripts.vt_client import get_analysis_vt
+from scripts.file_scanner import pindai_file, tingkat_terparah, temuan as _temuan
+from scripts import file_type as _file_type
 from scripts.dom_phishing_detector import analyze_url_heuristics
 from scripts.safebrowsing_client import check_url_safebrowsing
 from scripts.ai_hermes import generate_hermes_alert, run_hermes_agent
 from scripts import chat_guard
-from scripts.archive_inspector import periksa_arsip, sinyal_arsip
-from scripts.office_inspector import periksa_office, sinyal_office
 
 # Penanda versi kode. Muncul di log startup DAN di baris [Lapis 5], supaya
 # "apakah kode baru sudah jalan di server?" bisa dijawab dari log saja —
 # tanpa perlu menjalankan skrip apa pun di server.
-_KODE_VERSI = "agent-2026-09-23"
+# ⚠️  NAIKKAN setiap perubahan perilaku pipeline. Nilai lama
+# ("agent-2026-09-23") sempat dipakai dua versi berbeda, sehingga dari log
+# server tidak bisa dipastikan versi mana yang berjalan.
+_KODE_VERSI = "pemindai-file-2026-09-26"
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="SENTINEL Core Pipeline")
@@ -79,6 +83,10 @@ class IngestPayload(BaseModel):
     original_sender: Optional[str] = None
     original_message: Optional[str] = None
     msg_id: Optional[str] = None
+    # Lampiran yang TIDAK diteruskan gateway (terlalu besar / gagal diunduh):
+    # {"nama": str, "ukuran_byte": int, "alasan": str}. Tanpa ini pesannya
+    # hilang tanpa alert.
+    lampiran_dilewati: Optional[dict] = None
 
     @field_validator("platform")
     @classmethod
@@ -320,6 +328,68 @@ def _weak_signals(heuristics: dict) -> list:
     return signals
 
 
+def _temuan_lampiran_dilewati(info: dict) -> dict:
+    """Temuan untuk lampiran yang tidak bisa dipindai karena tidak sampai ke Core."""
+    nama = str((info or {}).get("nama") or "lampiran")[:120]
+    ukuran = int((info or {}).get("ukuran_byte") or 0)
+    alasan = str((info or {}).get("alasan") or "tidak diketahui")[:120]
+    ext = os.path.splitext(nama)[1].lower()
+    program = ext in {".apk", ".exe", ".msi", ".jar", ".scr", ".bat", ".cmd",
+                      ".ps1", ".vbs", ".js", ".hta"} | _file_type.EKSTENSI_SKRIP
+    mb = f" ({ukuran / 1024 / 1024:.0f} MB)" if ukuran else ""
+    return _temuan(
+        "LAMPIRAN_TIDAK_DIPINDAI", "HIGH" if program else "SUSPICIOUS",
+        f"Lampiran '{nama}'{mb} tidak bisa dipindai: {alasan}. Isinya BELUM "
+        f"diperiksa — jangan {'instal atau jalankan' if program else 'buka'} "
+        f"sebelum Anda yakin sumbernya.")
+
+
+# Jadwal cek ulang hasil VirusTotal untuk program yang baru diunggah (detik
+# setelah unggah). VirusTotal biasanya selesai dalam 1-3 menit.
+VT_CEK_ULANG_DETIK = (120, 240, 480)
+
+
+def _jadwalkan(detik: float, fn) -> threading.Timer:
+    """Titik tukar untuk uji: produksi memakai Timer daemon."""
+    t = threading.Timer(detik, fn)
+    t.daemon = True
+    t.start()
+    return t
+
+
+def _cek_ulang_vt(analysis_id: str, sender_id: str, platform: str, nama_file: str,
+                  msg_id: Optional[str], sisa: tuple) -> None:
+    """
+    Ambil hasil VirusTotal untuk unggahan sebelumnya; kirim ALERT SUSULAN kalau
+    ternyata berbahaya. Hilang saat proses restart (jadwalnya di memori) —
+    diterima: alert utama sudah terkirim/senyap berdasarkan pemeriksaan lokal.
+    """
+    konteks = f"msg_id={msg_id!r}"
+    try:
+        r = get_analysis_vt(analysis_id)
+        if r.get("checked") and r.get("completed"):
+            positif = r.get("positives", 0)
+            if positif > 0:
+                print(f"[VT-Susulan] {konteks} {positif} mesin menandai berbahaya — alert susulan.")
+                send_alert_to_user(sender_id, platform, (
+                    f"🚨 *PEMBARUAN SENTINEL — FILE BERBAHAYA*\n\n"
+                    f"File *{nama_file}* yang Anda terima tadi baru selesai dipindai "
+                    f"VirusTotal: *{positif} mesin antivirus* menandainya BERBAHAYA.\n\n"
+                    f"Jangan buka/instal. Kalau sudah terlanjur diinstal, hapus aplikasinya, "
+                    f"putuskan internet, dan ganti PIN/kata sandi penting dari perangkat lain."
+                ), msg_id)
+            else:
+                print(f"[VT-Susulan] {konteks} VirusTotal selesai: 0 mesin menandai berbahaya.")
+            return
+        if sisa:
+            _jadwalkan(sisa[0], lambda: _cek_ulang_vt(
+                analysis_id, sender_id, platform, nama_file, msg_id, sisa[1:]))
+        else:
+            print(f"[VT-Susulan] {konteks} hasil VirusTotal tidak tersedia setelah semua percobaan.")
+    except Exception as e:
+        print(f"[VT-Susulan] {konteks} gagal: {type(e).__name__}")
+
+
 def _sinyal_rantai_redirect(url: str) -> list:
     """
     Sinyal dari rantai redirect, dibungkus supaya TIDAK PERNAH menggagalkan
@@ -350,7 +420,8 @@ def process_threat_pipeline(
     text_urls: list = None,
     original_sender: str = None,
     original_message: str = None,
-    msg_id: str = None
+    msg_id: str = None,
+    lampiran_dilewati: dict = None,
 ):
     # Starlette menjalankan fungsi sinkron ini di threadpool.
     log_context = f"msg_id={msg_id!r}"
@@ -374,163 +445,45 @@ def process_threat_pipeline(
             }
         }
 
-        extracted_urls = text_urls if text_urls else []
+        extracted_urls = list(text_urls) if text_urls else []
         is_malicious = False
         weak_signal_urls = []   # kandidat zona abu-abu (Tingkat 3)
-        catatan_arsip = []      # hasil pemeriksaan isi arsip (Lapis 2b)
-        catatan_office = []     # hasil pemeriksaan dokumen Office (Lapis 2c)
-        catatan_pdf = []        # hasil pemeriksaan PDF (Lapis 2a)
-
-        # --- Lapis 2a: BUKA ISI PDF ---------------------------------------
+        # --- Lapis 2: PINDAI ISI FILE (scripts/file_scanner.py) ------------
         #
-        # Kenapa memakai `periksa_pdf`, bukan `extract_links_from_pdf`:
-        #
-        # Bentuk lama mengembalikan daftar kosong untuk LIMA keadaan berbeda —
-        # berkas tidak ada, bukan PDF, PDF rusak, PDF terkunci, dan PDF bersih
-        # tanpa link. Pemanggilnya tidak punya cara membedakan "sudah
-        # diperiksa, tidak ada link" dari "tidak bisa dibaca sama sekali".
-        #
-        # Untuk PDF itu penting: PDF yang gagal dibuka bisa saja justru berisi
-        # link phishing, dan tanpa pembedaan ia lewat tanpa satu pun jejak.
-        # Kalau gagal, itu harus terlihat — di log DAN di catatan Hermes.
-        if file_path and os.path.basename(file_path).lower().endswith('.pdf'):
-            print("[Lapis 2a] Mengekstrak PDF...")
-            hasil_pdf = periksa_pdf(file_path)
-            extracted_urls.extend(hasil_pdf.get("url", []))
+        # Dulu di sini ada tiga cabang terpisah (PDF/arsip/Office) yang dipilih
+        # dari EKSTENSI nama file, ditambah cabang VirusTotal yang peka huruf
+        # besar/kecil (`Undangan.APK` tidak pernah dicek). Sekarang semuanya
+        # lewat satu orkestrator yang mengenali jenis file dari ISINYA dan
+        # mengembalikan temuan seragam {kode, tingkat, penjelasan}.
+        # Lihat docs/RENCANA_PEMINDAI_FILE.md §4.
+        hasil_file = None
+        temuan_file = []
+        if file_path:
+            print(f"[Lapis 2] {log_context} Memindai isi file...")
+            hasil_file = pindai_file(file_path, original_message or "")
+            temuan_file = list(hasil_file["temuan"])
+            scan_report["threat_findings"].update(hasil_file["threat_findings"])
+            for u in hasil_file["url"]:
+                if u not in extracted_urls:
+                    extracted_urls.append(u)
+            # Program yang baru diunggah ke VirusTotal: hasilnya belum ada.
+            # Dicek ulang di latar belakang — alert susulan kalau berbahaya.
+            tertunda = hasil_file.get("vt_tertunda")
+            if tertunda:
+                nama_asli = os.path.basename(file_path).split("_", 2)[-1]
+                _jadwalkan(VT_CEK_ULANG_DETIK[0], lambda: _cek_ulang_vt(
+                    tertunda["analysis_id"], sender_id, platform, nama_asli,
+                    msg_id, VT_CEK_ULANG_DETIK[1:]))
 
-            if not hasil_pdf.get("ok"):
-                print(f"    [!] PDF TIDAK BISA DIPERIKSA: "
-                      f"{hasil_pdf.get('error', 'sebab tidak diketahui')}")
-                catatan_pdf.append(
-                    f"Lampiran PDF tidak bisa dibuka oleh pemindai "
-                    f"({hasil_pdf.get('error', 'sebab tidak diketahui')}). "
-                    f"Ini bukan berarti aman — isinya belum pernah diperiksa."
-                )
-            else:
-                if hasil_pdf.get("peringatan"):
-                    print(f"    [!] {hasil_pdf['peringatan']}")
-                    catatan_pdf.append(
-                        f"Catatan teknis pemindaian PDF: "
-                        f"{hasil_pdf['peringatan']}.")
-                print(f"    -> {len(hasil_pdf.get('url', []))} link ditemukan "
-                      f"di dalam PDF.")
+        # Lampiran yang TIDAK sampai ke Core (terlalu besar / gagal diunduh di
+        # gateway). Dulu pesan seperti ini hilang tanpa jejak — APK 40 MB tidak
+        # dipindai DAN tidak dilaporkan.
+        if lampiran_dilewati:
+            temuan_file.append(_temuan_lampiran_dilewati(lampiran_dilewati))
 
-        # --- Lapis 2b: BUKA ISI ARSIP -------------------------------------
-        #
-        # Kenapa ini ada, dan kenapa ia sanggup berdiri sendiri:
-        #
-        # Versi sebelumnya hanya mengenali `.zip` lewat cabang VirusTotal di
-        # Lapis 4 — dan yang di-hash adalah ARSIPNYA, bukan isinya. Untuk
-        # "Undangan Pernikahan.zip" yang berisi `Undangan.apk`, arsipnya belum
-        # pernah dilihat VirusTotal, jadi hasilnya "belum ada di VT" dan tidak
-        # ada satu pun informasi yang berguna bagi korban.
-        #
-        # Yang membuat arsip berbahaya justru KOMBINASINYA, dan kombinasi itu
-        # hanya terlihat kalau isinya dibuka: nama file yang meyakinkan di
-        # lapisan luar, dan program di dalamnya.
-        #
-        # Hasilnya dipakai dua arah: kalimatnya masuk `catatan_arsip` untuk
-        # Hermes, dan isinya (kalau ada) dibuka supaya jangan berhenti jadi
-        # daftar nama.
-        if file_path and os.path.basename(file_path).lower().endswith(
-            ('.zip', '.rar', '.7z', '.tar', '.gz', '.tgz')
-        ):
-            print("[Lapis 2b] Memeriksa isi arsip...")
-            arsip = periksa_arsip(file_path)
-            scan_report["threat_findings"]["arsip"] = arsip
-
-            if arsip.get("ok"):
-                entri = arsip.get("entri") or []
-                sinyal = sinyal_arsip(arsip, original_message or "")
-                catatan_arsip = sinyal
-                print(f"    -> {len(entri)} entri dibaca, {len(sinyal)} sinyal")
-                for s in sinyal:
-                    print(f"       ! {s}")
-
-                # Arsip yang isinya CAMPURAN dokumen + program sudah cukup
-                # membuktikan penyamaran — tidak perlu menunggu Hermes.
-                # Menunggu berarti arsipnya lolos ke korban tanpa peringatan
-                # apa pun kalau LLM-nya kebetulan sedang gagal.
-                if sinyal:
-                    is_malicious = True
-
-                # --- Arsip bersarang: telusuri satu lapis lagi -------------
-                #
-                # Penyerang memakai `.zip` di dalam `.zip` justru supaya isi
-                # sebenarnya tidak pernah dibaca. Satu lapis sudah menangkap
-                # mayoritas kasus; lebih dari itu tidak sepadan waktunya dan
-                # membuka jalan untuk arsip yang saling bersarang tanpa ujung.
-                dalam = [e for e in entri
-                         if os.path.splitext(e.get("nama", ""))[1].lower()
-                         in ('.zip', '.rar', '.7z')]
-                if dalam:
-                    print(f"    -> Ada {len(dalam)} arsip bersarang; "
-                          f"diperiksa sebagai sinyal, tidak dibuka (cegah rekursi).")
-            else:
-                # ⚠️  "TIDAK BISA DIPERIKSA" BUKAN "AMAN".
-                #
-                # Ini pembedaan yang sama dengan tiga-keadaan VirusTotal, dan
-                # sengaja tidak disamakan. Kalau `rarfile`/`py7zr` tidak ada di
-                # server, arsip `.rar` tetap tidak bisa dibaca — tapi laporkan
-                # itu sebagai keterbatasan kita, bukan sebagai kecurigaan
-                # (peringatan palsu) dan bukan sebagai izin lewat (bahaya).
-                print(f"    [!] Arsip TIDAK bisa diperiksa: {arsip.get('error')}")
-                scan_report["threat_findings"]["arsip_unchecked_reason"] = arsip.get("error")
-
-        # --- Lapis 2c: BUKA ISI DOKUMEN OFFICE ----------------------------
-        #
-        # Kenapa ini dipisah dari Lapis 2b meski sama-sama ZIP:
-        # yang dicari berbeda. Di arsip kita mencari BERKAS apa yang ada di
-        # dalamnya; di dokumen Office kita mencari apa yang ada DI DALAM
-        # berkasnya sendiri — makro dan tautan tersembunyi.
-        #
-        # Dua hal yang tidak terlihat dari luar, dan keduanya tidak akan
-        # pernah ditemukan dengan mengirim dokumennya ke VirusTotal:
-        #
-        #   1. `vbaProject.bin` — program yang berjalan saat korban menekan
-        #      "Enable Content". Tabel nilai tidak pernah butuh ini.
-        #   2. Tautan yang disamarkan — teksnya "lihat tagihan", tujuannya
-        #      domain penipuan.
-        #
-        # ⚠️  `.doc`/`.xls`/`.ppt` (format lama) BUKAN ZIP. Modul ini
-        # melaporkannya sebagai TIDAK BISA DIPERIKSA, bukan sebagai aman —
-        # dan itu memang jawaban yang benar. Menyamar sebagai "sudah
-        # diperiksa" adalah bug tiga-keadaan yang sudah berulang di proyek ini.
-        if file_path and os.path.basename(file_path).lower().endswith(
-            ('.docx', '.xlsx', '.pptx', '.docm', '.xlsm', '.pptm',
-             '.doc', '.xls', '.ppt')
-        ):
-            print("[Lapis 2c] Memeriksa isi dokumen Office...")
-            office = periksa_office(file_path)
-            scan_report["threat_findings"]["office"] = {
-                k: v for k, v in office.items() if k != "entri"
-            }
-
-            if office.get("ok"):
-                sinyal = sinyal_office(office, original_message or "")
-                catatan_office = sinyal
-                makro = office.get("makro") or {}
-                print(f"    -> makro: {'ADA' if makro.get('ada') else 'tidak ada'}"
-                      f"{' (diblokir)' if makro.get('dimatikan') else ''}, "
-                      f"{len(office.get('url') or [])} tautan")
-
-                # Makro yang AKTIF sudah cukup membuktikan dokumen ini
-                # bersenjata. Tidak perlu menunggu Hermes: kalau LLM-nya
-                # sedang gagal, dokumen bermakro akan sampai ke korban tanpa
-                # peringatan apa pun.
-                if makro.get("ada") and not makro.get("dimatikan"):
-                    is_malicious = True
-
-                for s in sinyal:
-                    print(f"       ! {s}")
-
-                # Tautan di dalam dokumen ikut dianalisis lapis URL di bawah,
-                # supaya link yang disamarkan di dalam .docx mendapat
-                # pemeriksaan yang sama dengan link yang dikirim langsung.
-                extracted_urls.extend(office.get("url") or [])
-            else:
-                print(f"    [!] Dokumen TIDAK bisa diperiksa: {office.get('error')}")
-                scan_report["threat_findings"]["office_unchecked_reason"] = office.get("error")
+        for t in temuan_file:
+            print(f"       ! [{t['tingkat']}] {t['kode']}: {t['penjelasan']}")
+        scan_report["threat_findings"]["temuan_file"] = temuan_file
 
         if extracted_urls:
             print("[Lapis 3] Menganalisis URL...")
@@ -587,127 +540,14 @@ def process_threat_pipeline(
 
             scan_report["threat_findings"]["url_analysis"] = url_results
 
-        if file_path and file_path.endswith(('.apk', '.exe', '.zip', '.rar', '.7z')):
-            print("[Lapis 4] Menganalisis File ke VirusTotal...")
-            # Fix bug: pastikan kita hitung hash dulu karena A3 butuh hash
-            import hashlib
-            # Dibaca per potongan, bukan `f.read()` sekaligus.
-            #
-            # `f.read()` memuat SELURUH file ke memori. Untuk `.apk` atau
-            # arsip besar yang dikirim lewat WhatsApp, itu berarti proses Core
-            # menahan ratusan MB sekaligus — dan analisisnya berjalan di
-            # background task, jadi lonjakan ini terjadi sambil melayani
-            # pesan lain. Chunking tidak mengubah hasil hash sama sekali,
-            # hanya puncak pemakaian memorinya.
-            h = hashlib.sha256()
-            with open(file_path, "rb") as f:
-                for potongan in iter(lambda: f.read(1024 * 1024), b""):
-                    h.update(potongan)
-            sha256 = h.hexdigest()
-
-            vt_result = check_file_hash_vt(sha256)
-            scan_report["threat_findings"]["sha256"] = sha256
-
-            # Tiga keadaan, dan hanya yang pertama boleh disimpulkan:
-            #   checked=True          -> benar-benar diperiksa (ada/tidak ada)
-            #   status ERROR/SKIPPED  -> TIDAK diperiksa; jangan simpulkan apa pun
-            #
-            # Ini penting karena `vt_result.get("found")` bernilai falsy untuk
-            # ketiganya, jadi kegagalan pemeriksaan akan tampak persis seperti
-            # "file belum pernah diindeks" — lalu upload dijalankan dan kuota
-            # terbakar hanya karena API-nya yang bermasalah.
-            vt_diperiksa = vt_result.get("checked", False)
-            scan_report["threat_findings"]["virustotal_checked"] = vt_diperiksa
-            if not vt_diperiksa:
-                scan_report["threat_findings"]["virustotal_unchecked_reason"] = vt_result.get("error")
-                print(f"    [!] VirusTotal TIDAK memeriksa hash ini "
-                      f"({vt_result.get('status')}) — {vt_result.get('error')}")
-
-            # --- Tingkat 2: Hermes menilai kelayakan upload SEBELUM dipakai ---
-            # Upload ke VT mahal (kuota + waktu tunggu). Hash yang belum dikenal
-            # tidak otomatis berarti berbahaya, jadi kita minta Hermes menimbang
-            # dulu berdasarkan konteks yang sudah ada. Keputusannya dicatat
-            # supaya bisa diaudit, bukan sekadar "dilewati".
-            # Hanya triage + upload kalau hash BENAR-BENAR belum pernah diindeks.
-            # Kalau pemeriksaannya sendiri gagal, upload tidak akan menambah
-            # informasi apa pun — kegagalannya sama (key/kuota/jaringan).
-            if not vt_diperiksa:
-                print("    -> Upload dilewati (VirusTotal tidak bisa diperiksa).")
-            elif not vt_result.get("found"):
-                triage = run_hermes_agent(
-                    {
-                        "tugas": "triage_upload_virustotal",
-                        "filename": os.path.basename(file_path),
-                        "sha256": sha256,
-                        "ukuran_byte": os.path.getsize(file_path),
-                        "pesan_pengirim": original_message or "-",
-                        "url_mencurigakan_di_pesan": [u["url"] for u in url_results] if extracted_urls else [],
-                        "catatan": (
-                            "Hash ini belum ada di VirusTotal. Tentukan apakah file ini "
-                            "perlu diunggah ke VirusTotal untuk dipindai, atau cukup "
-                            "dilaporkan sebagai mencurigakan tanpa memakai kuota API."
-                        ),
-                    },
-                    allowed_tools=["osint_search"],
-                    max_steps=2,
-                )
-                scan_report["threat_findings"]["vt_triage"] = {
-                    "status": triage.get("status"),
-                    "reason": triage.get("reason"),
-                    "trace": triage.get("trace"),
-                }
-                print(f"    -> Triage Hermes: {triage.get('status')} ({triage.get('reason')})")
-
-                # Upload tetap dilakukan kalau Hermes ragu atau tidak menjawab —
-                # kuota lebih murah daripada melewatkan malware.
-                if triage.get("status") == "SAFE" and triage.get("ok"):
-                    print("    -> Upload dilewati (Hermes menilai tidak perlu).")
-                else:
-                    print("    -> File baru, mengunggah ke VirusTotal...")
-                    upload_result = upload_and_scan_file_vt(file_path)
-                    scan_report["threat_findings"]["virustotal"] = upload_result
-
-                    # ⚠️  BERHASIL DIUNGGAH BUKAN BERARTI BERBAHAYA.
-                    #
-                    # Kode lama memakai `upload_result["status"] == "SUCCESS"`
-                    # sebagai bukti bahaya. Status itu hanya berarti berkasnya
-                    # DITERIMA VirusTotal: responsnya cuma
-                    # `{"id": ..., "type": "analysis"}`, yaitu tanda terima,
-                    # bukan hasil pindai.
-                    #
-                    # Akibatnya nyata: arsip FOTO LIBURAN yang belum pernah
-                    # dilihat VirusTotal menjadi CRITICAL — bukan karena ada
-                    # apa pun di dalamnya, tapi karena unggahannya berhasil.
-                    # Setiap kiriman wajar yang belum pernah dipindai akan
-                    # memicu alert, dan korban yang dibanjiri peringatan palsu
-                    # akan mengabaikan peringatan yang benar.
-                    #
-                    # Keputusan hanya boleh diambil dari `checked` (apakah
-                    # analisisnya benar-benar bisa dibaca) dan `positives`
-                    # (berapa mesin menandai berbahaya):
-                    #   checked=False             -> tidak diperiksa; jangan simpulkan
-                    #   checked=True, positives>0 -> berbahaya
-                    #   checked=True, positives=0 -> bersih
-                    #
-                    # Uji regresi: test_vt_states.py::
-                    # test_upload_sukses_bukan_bukti_bahaya
-                    if not upload_result.get("checked"):
-                        print("    [!] Berkas terunggah tapi hasil pindainya "
-                              "belum bisa dibaca — tidak ada vonis. "
-                              "(Upload bukan bukti bahaya.)")
-                    elif upload_result.get("positives", 0) > 0:
-                        print(f"    -> VirusTotal: "
-                              f"{upload_result['positives']} mesin menandai berbahaya.")
-                        is_malicious = True
-                    else:
-                        print("    -> VirusTotal: bersih di semua mesin.")
-            else:
-                scan_report["threat_findings"]["virustotal"] = vt_result
-                if vt_result.get("positives", 0) > 0:
-                    is_malicious = True
-
         if is_malicious:
             scan_report["risk_level"] = "CRITICAL"
+
+        # Temuan file ikut menentukan status deterministik. INFO (pengingat
+        # ringan) bukan status risiko — ditangani terpisah di bawah.
+        tingkat_file = tingkat_terparah([t for t in temuan_file if t["tingkat"] != "INFO"])
+        if tingkat_file:
+            scan_report["risk_level"] = _worse(scan_report["risk_level"], tingkat_file)
 
         # --- Tingkat 1 & 3: Hermes sebagai agent ---
         # Agent menerima SELURUH hasil mentah semua lapis dan boleh memakai tool
@@ -729,9 +569,8 @@ def process_threat_pipeline(
                 "status_deterministik": scan_report["risk_level"],
                 "temuan": scan_report["threat_findings"],
                 "url_sinyal_lemah": weak_signal_urls,
-                "catatan_arsip": catatan_arsip,
-                "catatan_office": catatan_office,
-                "catatan_pdf": catatan_pdf,
+                "temuan_file": temuan_file,
+                "catatan_file": hasil_file["catatan"] if hasil_file else [],
                 "catatan": (
                     "Status deterministik sudah ditetapkan oleh scanner. Tugas Anda "
                     "memverifikasi dan menaikkan status ke SUSPICIOUS bila ada bukti "
@@ -831,7 +670,8 @@ async def ingest_message(
         payload.urls,
         payload.original_sender,
         payload.original_message,
-        payload.msg_id
+        payload.msg_id,
+        payload.lampiran_dilewati,
     )
     return {"status": "ok"}
 

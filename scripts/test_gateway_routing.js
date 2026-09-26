@@ -433,6 +433,23 @@ test("failed document submission removes temporary file", async h => {
   assert.equal(h.ingest().length, 1);
   assert(!fs.existsSync(h.ingest()[0].payload.file_path));
 });
+// B3 (docs/RENCANA_PEMINDAI_FILE.md): lampiran yang terlalu besar dulu tidak
+// diunduh DAN tidak dilaporkan — APK 40 MB hilang tanpa alert.
+test("oversized attachment is reported to Core instead of silently dropped", async h => {
+  const msg = message({ content: { documentMessage: {
+    fileName: "Undangan.apk", fileLength: 40 * 1024 * 1024 } } });
+  await h.emit(A, msg);
+  assert.equal(h.ingest().length, 1, "Oversized attachment must still reach Core");
+  const payload = h.ingest()[0].payload;
+  assert.equal(payload.file_path, null);
+  assert.equal(payload.lampiran_dilewati.nama, "Undangan.apk");
+  assert.equal(payload.lampiran_dilewati.ukuran_byte, 40 * 1024 * 1024);
+  assert.match(payload.lampiran_dilewati.alasan, /batas/);
+  const result = await h.deliver(payload, "SAFE");
+  assert.equal(result.alerts.length, 1, "Unscanned APK must produce an alert even if Hermes says SAFE");
+  assert.deepEqual(h.sends.map(s => s.jid), [pn(A)]);
+});
+
 test("session status requires API key and exposes missing credentials", async h => {
   assert.equal((await h.api("GET", "/api/sessions", {}, "wrong-key")).statusCode, 401);
   const result = await h.api("GET", "/api/sessions");

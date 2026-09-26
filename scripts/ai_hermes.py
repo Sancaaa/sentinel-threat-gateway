@@ -528,6 +528,10 @@ def _call_llm(messages: list, max_tokens: int = 500, tools: list = None):
                 api_key=PANITIA_API_KEY,
                 base_url=PANITIA_BASE_URL,
                 timeout=15,
+                # Default SDK = 2 retry: saat API Panitia lambat, satu panggilan
+                # bisa tertahan ± 45 dtk sebelum failover ke DeepSeek. Satu
+                # retry cukup untuk gangguan sesaat; sisanya biar failover.
+                max_retries=LLM_MAX_RETRIES,
             )
             kwargs = {
                 "model": PANITIA_MODEL,
@@ -559,6 +563,7 @@ def _call_llm(messages: list, max_tokens: int = 500, tools: list = None):
             api_key=DEEPSEEK_API_KEY,
             base_url=DEEPSEEK_BASE_URL,
             timeout=30,
+            max_retries=LLM_MAX_RETRIES,
         )
         kwargs = {
             "model": DEEPSEEK_MODEL,
@@ -627,6 +632,9 @@ ATURAN KETAT:
 # Batas langkah keras. Tanpa ini agent bisa memanggil tool tanpa henti dan
 # menghabiskan kuota API. 6 langkah cukup untuk pola penyelidikan yang wajar.
 MAX_AGENT_STEPS = 6
+
+# Batas retry client OpenAI (default SDK = 2). Lihat _call_llm.
+LLM_MAX_RETRIES = 1
 
 
 def _summarize_tool_result(name: str, result: dict) -> str:

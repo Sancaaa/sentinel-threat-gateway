@@ -99,6 +99,12 @@ jobs:
       - name: Uji kontrak status Core
         run: python -m pytest scripts/test_status_contract.py -q
 
+      # Pemindai ISI file (docs/RENCANA_PEMINDAI_FILE.md): jenis file dari isi,
+      # penyamaran, vonis VirusTotal yang jujur, privasi unggahan, dan
+      # pembongkar per jenis. Hanya sampel buatan sendiri, tanpa jaringan.
+      - name: Uji pemindai isi file
+        run: python -m pytest scripts/test_file_scanner.py -q
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
