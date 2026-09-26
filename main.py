@@ -695,6 +695,21 @@ def _analisis_pesan(scan_report, log_context, t_mulai, sisa_waktu, urls_pesan, s
         _CACHE_HASIL.simpan(kunci_hasil, {"risk": risk, "alert": teks, "vt_tertunda": vt_tertunda})
         return risk, teks
 
+    # --- Pengingat ringan: APK tanpa tanda bahaya ----------------------------
+    #
+    # Keputusan pemilik proyek (2026-09-26): APK dari chat yang TIDAK memiliki
+    # tanda bahaya tetap diberi pengingat — tanpa kata "berbahaya", dan tanpa
+    # Hermes (tidak ada yang perlu diselidiki; cepat dan tanpa biaya LLM).
+    # Kalau VirusTotal belakangan menandainya berbahaya, alert susulan tetap
+    # dikirim oleh _cek_ulang_vt.
+    pengingat = [t for t in temuan_file if t["tingkat"] == "INFO"]
+    if risk == "SAFE" and pengingat and not urls_pesan and not weak_signal_urls:
+        teks = ("ℹ️ *SENTINEL — PENGINGAT*\n\n"
+                + (f"File: *{nama_file}*\n\n" if nama_file else "")
+                + "\n".join(t["penjelasan"] for t in pengingat))
+        _CACHE_HASIL.simpan(kunci_hasil, {"risk": "INFO", "alert": teks, "vt_tertunda": vt_tertunda})
+        return "INFO", teks
+
     # --- Lapis 5: Hermes agent, dengan batas waktu --------------------------
     # Kode LAMA mencetak "[Lapis 5] Memanggil DeepSeek AI (Hermes)...". Baris
     # ini sengaja dinamai berbeda: ia satu-satunya penanda di log yang
@@ -824,7 +839,8 @@ def process_threat_pipeline(
 
         print(f"[Pipeline] {log_context} [durasi] total: "
               f"{int((time.monotonic() - t_mulai) * 1000)} ms")
-        if risk not in ALERTING_STATUSES:
+        # INFO = pengingat ringan (bukan status risiko, tapi tetap dikirim).
+        if risk not in ALERTING_STATUSES and risk != "INFO":
             print(f"[Pipeline] {log_context} Status {risk} — senyap (tidak ada alert dikirim).")
             return
 

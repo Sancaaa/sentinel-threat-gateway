@@ -149,7 +149,20 @@ def _periksa_office(path, konteks, hasil):
     hasil["url"].extend(office.get("url") or [])
 
 
+def _periksa_apk(path, konteks, hasil):
+    try:
+        from scripts.apk_inspector import periksa_apk
+    except ImportError:
+        from apk_inspector import periksa_apk
+    apk = periksa_apk(path, konteks.get("nama_klaim") or os.path.basename(path))
+    hasil["threat_findings"]["apk"] = {k: apk[k] for k in ("ok", "paket", "label", "izin", "error")}
+    hasil["temuan"].extend(apk["temuan"])
+    konteks["log"](f"    -> APK: paket={apk.get('paket')} | {len(apk.get('izin') or [])} izin | "
+                   f"{len(apk['temuan'])} temuan")
+
+
 PEMERIKSA: Dict[str, Callable] = {
+    "apk": _periksa_apk,
     "pdf": _periksa_pdf,
     "zip": _periksa_arsip, "rar": _periksa_arsip, "7z": _periksa_arsip,
     "tar": _periksa_arsip, "gzip": _periksa_arsip,
@@ -222,7 +235,10 @@ def pindai_file(path: str, pesan: str = "", *, log: Callable[[str], None] = prin
         "vt_tertunda": None, "durasi": {},
     }
     sw = _Stopwatch(log)
-    konteks = {"log": log, "pesan": pesan, "vt": vt or _vt_bawaan()}
+    # Nama asli dari pengirim (tanpa awalan `<timestamp>_<acak>_` karantina):
+    # dipakai pemeriksa APK untuk mengenali nama umpan ("Undangan", "Tilang").
+    nama_klaim = os.path.basename(path or "").split("_", 2)[-1]
+    konteks = {"log": log, "pesan": pesan, "vt": vt or _vt_bawaan(), "nama_klaim": nama_klaim}
     try:
         with sw.tahap("kenali-jenis"):
             info = _ft.kenali_jenis(path)

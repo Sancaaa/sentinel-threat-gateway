@@ -105,6 +105,11 @@ jobs:
       - name: Uji pemindai isi file
         run: python -m pytest scripts/test_file_scanner.py -q
 
+      # APK dibongkar tanpa dijalankan: izin SMS, bot Telegram, Aksesibilitas,
+      # ikon tersembunyi. APK sintetis (manifest AXML asli, tanpa kode jahat).
+      - name: Uji pembongkar APK
+        run: python -m pytest scripts/test_apk_inspector.py -q
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22"

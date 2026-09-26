@@ -119,7 +119,12 @@ async function harness({ users = [A, B], restoreOnly = false, missingCreds = [],
       return { state: { creds: JSON.parse(sandboxFs.readFileSync(path.join(folder, "creds.json"), "utf8")), keys: {} },
         saveCreds: async () => {} };
     },
-    downloadContentFromMessage: async function* () { yield Buffer.from("Harmless offline fixture"); },
+    // `__isiUji` (base64) memungkinkan uji mengirim isi file tertentu, mis.
+    // APK sintetis dari scripts/fixture_apk.py. Default: teks tidak berbahaya.
+    downloadContentFromMessage: async function* (media) {
+      yield media && media.__isiUji ? Buffer.from(media.__isiUji, "base64")
+        : Buffer.from("Harmless offline fixture");
+    },
     jidNormalizedUser: jid => jid.replace(/:\d+(?=@)/, ""),
     Browsers: { ubuntu: name => ["Ubuntu", name, "1.0"] },
     fetchLatestWaWebVersion: async () => ({ version: [2, 3000, 1015901307], isLatest: true }),
@@ -448,6 +453,42 @@ test("oversized attachment is reported to Core instead of silently dropped", asy
   const result = await h.deliver(payload, "SAFE");
   assert.equal(result.alerts.length, 1, "Unscanned APK must produce an alert even if Hermes says SAFE");
   assert.deepEqual(h.sends.map(s => s.jid), [pn(A)]);
+});
+
+// Fase 2: APK dibongkar isinya. Isi APK dibuat oleh fixture Python yang sama
+// dengan uji unit, supaya format AXML-nya asli (bukan tiruan JS).
+function apkSintetis(jenis) {
+  const python = [process.env.SENTINEL_TEST_PYTHON,
+    path.join(ROOT, ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python")]
+    .filter(Boolean).find(p => p === "python" || fs.existsSync(p)) || "python";
+  const kode = jenis === "pencuri"
+    ? "F.apk(F.manifest(izin=['android.permission.RECEIVE_SMS','android.permission.INTERNET']), dex=b'dex https://api.telegram.org/bot/x')"
+    : "F.apk()";
+  const out = execFileSync(python, ["-c",
+    `import sys,base64; sys.path.insert(0,'scripts'); import fixture_apk as F; print(base64.b64encode(${kode}).decode())`],
+  { cwd: ROOT, encoding: "utf8" });
+  return out.trim();
+}
+test("outsider OTP-stealer APK reaches A as an immediate DANGER alert", async h => {
+  const msg = message({ content: { documentMessage: {
+    fileName: "Undangan Pernikahan.apk", fileLength: 1000, __isiUji: apkSintetis("pencuri") } } });
+  await h.emit(A, msg);
+  const payload = h.ingest()[0].payload;
+  const result = await h.deliver(payload, "SAFE");
+  assert.equal(result.agent_calls, 0, "CRITICAL evidence must not wait for Hermes");
+  assert.equal(result.alerts.length, 1);
+  assert.match(result.alerts[0].message, /BAHAYA/);
+  assert.match(result.alerts[0].message, /PENCURI OTP/);
+  assert.deepEqual(h.sends.map(s => s.jid), [pn(A)]);
+});
+test("clean APK gets a gentle reminder, not a danger alert", async h => {
+  const msg = message({ content: { documentMessage: {
+    fileName: "Kalkulator.apk", fileLength: 1000, __isiUji: apkSintetis("bersih") } } });
+  await h.emit(A, msg);
+  const result = await h.deliver(h.ingest()[0].payload, "SAFE");
+  assert.equal(result.alerts.length, 1);
+  assert.match(result.alerts[0].message, /PENGINGAT/);
+  assert.doesNotMatch(result.alerts[0].message, /BAHAYA/);
 });
 
 test("session status requires API key and exposes missing credentials", async h => {
