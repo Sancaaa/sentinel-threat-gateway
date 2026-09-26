@@ -33,8 +33,10 @@ function loadActiveUsers() {
 }
 function saveActiveUsers(users) {
   fs.writeFileSync(ACTIVE_USERS_FILE, JSON.stringify(users), "utf8");
+  muatPetaLid(); // daftar client berubah -> pemetaan LID ikut berubah
 }
 loadActiveUsers();
+muatPetaLid();
 
 const sessions = {}; // Map sessionKey -> { sock, contactsMap, messageRetryCache }
 
@@ -45,6 +47,17 @@ const sessions = {}; // Map sessionKey -> { sock, contactsMap, messageRetryCache
 // sebagai pesan masuk dan memicu analisis baru tanpa henti.
 const pesanTeranalisis = new Set();
 const BATAS_INGATAN_PESAN = 2000;
+
+// Grup yang baru saja menghasilkan laporan. Grup tidak dibalas, jadi tidak ada
+// loop alert yang perlu diputus — yang perlu dicegah berbeda: pesan yang SAMA
+// dilaporkan berkali-kali, sekali untuk tiap anggota grup yang akunnya juga
+// membaca pesan itu.
+//
+// Memori `msg_id` di atas TIDAK menutup kasus ini, karena id pesan berumur
+// pendek dan bot utama sering reconnect. Jeda per grup membuat satu percakapan
+// grup menghasilkan paling banyak satu laporan.
+const ingatanGrup = new Map();
+const INGATAN_GRUP_MS = 30_000;
 
 // Identitas browser/device yang dilaporkan ke WhatsApp.
 //
@@ -164,6 +177,85 @@ function identitasSesi(sock) {
     nomorBot: (sock?.user?.id || "").split(":")[0].split("@")[0] || null,
     lidBot: (sock?.authState?.creds?.me?.lid || "").split(":")[0].split("@")[0] || null,
   };
+}
+
+/**
+ * Peta LID -> nomor telepon, untuk SEMUA client tertaut yang punya sesi.
+ *
+ * ==================== KENAPA INI HARUS ADA ====================
+ *
+ * Bug nyata, dan akibatnya langsung dirasakan korban:
+ *
+ * WhatsApp memigrasi sebagian akun ke LID — pengenal yang **tidak memuat
+ * nomor telepon sama sekali**. Nomor client `6281236405859` bisa muncul di
+ * protokol sebagai `136747530891451@lid`, dan tidak ada satu pun digit nomor
+ * telepon di dalam angka itu.
+ *
+ * `cocokNomorClient` mencocokkan NOMOR TELEPON terhadap `activeUsers`:
+ *
+ *     const angkaU = String(u).replace(/\D/g, "");   // "6281236405859"
+ *     angkaLawan === angkaU || jidLawan.includes(angkaU)
+ *
+ * Untuk lawan berbentuk LID, keduanya gagal. Tidak ada `6281236405859` di
+ * dalam `136747530891451`. Akibatnya **client tertaut ditolak sebagai orang
+ * asing**, dan chatnya tidak pernah dibalas — persis yang terlihat di log:
+ *
+ *     ⏭️ Dilewati — lawan bicara bukan nomor client tertaut (lawan: 136747530891451)
+ *
+ * Angka itu adalah CLIENT SENDIRI, tapi sistem membacanya sebagai penyusup.
+ *
+ * Pemetaannya sudah tersedia sejak awal dan tidak pernah dipakai:
+ * `creds.json` tiap sesi menyimpan `me.id` (nomor telepon) DAN `me.lid`:
+ *
+ *     me.id  = 6281236405859:45@s.whatsapp.net
+ *     me.lid = 136747530891451:45@lid          <- pemetaan ini
+ *
+ * Jadi LID-nya dibaca dari sesi yang sudah ada, tanpa perlu API tambahan dan
+ * tanpa perlu bertanya ke WhatsApp.
+ *
+ * ⚠️  YANG TIDAK DILAKUKAN DI SINI: peta ini HANYA berisi client yang nomornya
+ * sudah ada di `activeUsers`. Sesi yang tertinggal dari nomor yang sudah
+ * dihentikan TIDAK ikut dimasukkan — kalau ikut, `/stopSentinel` bisa dibatalkan
+ * diam-diam oleh sesi lama yang masih ada di disk.
+ */
+let petaLid = new Map(); // lid -> nomor telepon
+
+function muatPetaLid() {
+  const baru = new Map();
+  const angkaAktif = new Set(activeUsers.map((u) => String(u).replace(/\D/g, "")));
+
+  let isi;
+  try {
+    isi = fs.readdirSync(__dirname);
+  } catch {
+    return; // direktori tidak terbaca — peta kosong, perilaku lama dipertahankan
+  }
+
+  for (const nama of isi) {
+    if (nama !== "auth_info_baileys" && !nama.startsWith("auth_info_baileys_")) continue;
+    try {
+      const creds = JSON.parse(
+        fs.readFileSync(path.join(__dirname, nama, "creds.json"), "utf8"),
+      );
+      const nomor = (creds?.me?.id || "").split(":")[0].split("@")[0];
+      const lid = (creds?.me?.lid || "").split(":")[0].split("@")[0];
+      if (!nomor || !lid) continue;
+      // Hanya client yang benar-benar tertaut — lihat peringatan di atas.
+      if (!angkaAktif.has(nomor)) continue;
+      baru.set(lid, nomor);
+    } catch {
+      // Sesi tanpa creds.json yang bisa dibaca bukan alasan untuk berhenti;
+      // sesi lain tetap dipetakan.
+    }
+  }
+
+  petaLid = baru;
+  if (baru.size) {
+    logMsg("PETA-LID", {
+      jumlah: baru.size,
+      isi: [...baru.entries()].map(([l, n]) => `${l}->${n}`).join(","),
+    });
+  }
 }
 
 /**
@@ -304,6 +396,31 @@ function normalizePhoneNumber(raw) {
   return normalized;
 }
 
+/**
+ * Penjaga terakhir: bot TIDAK PERNAH boleh mengirim apa pun ke grup.
+ *
+ * Sudah ada tiga lapis yang seharusnya mencegahnya — grup tidak dibalas di
+ * Gerbang 0, `/webhook/chat` ditutup untuk grup, dan alert selalu dikirim ke
+ * nomor client. Penjaga ini ada karena ketiganya adalah KODE, dan kode bisa
+ * berubah. Yang dijaga di sini adalah akibatnya: bot bukan anggota grup mana
+ * pun, ia hanya membaca lewat akun client, jadi satu pesan nyasar ke grup
+ * berarti bicara di depan semua orang dengan identitas client — sekaligus
+ * membocorkan bahwa nomor itu dipantau.
+ *
+ * Ditempatkan di sini, bukan di pemanggil, supaya SETIAP jalur kirim ikut
+ * terjaga tanpa perlu diingat satu per satu.
+ */
+function tolakKirimKeGrup(jid, konteks) {
+  if (!String(jid || "").endsWith("@g.us")) return;
+  console.error(
+    `[Gateway] ⛔ DIBLOKIR: percobaan kirim "${konteks}" ke grup ${jid}. ` +
+      `Bot tidak pernah boleh membalas ke grup — laporan hanya boleh lewat DM client.`,
+  );
+  const err = new Error("Pengiriman ke grup diblokir oleh SENTINEL");
+  err.sentinelBlokirGrup = true;
+  throw err;
+}
+
 /** Kirim pesan teks lewat gateway, dengan fallback error yang tidak melempar. */
 async function sendGatewayText(text, quoted, context) {
   const gatewaySock = sessions[GATEWAY_KEY]?.sock;
@@ -312,6 +429,7 @@ async function sendGatewayText(text, quoted, context) {
     return null;
   }
   try {
+    tolakKirimKeGrup(text.jid, context);
     return await gatewaySock.sendMessage(
       text.jid,
       { text: text.body },
@@ -1242,20 +1360,93 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
     // sessionKey ikut LOLOS walau ia bukan client tertaut.
     //
     // Yang menentukan keanggotaan hanyalah daftar client tertaut.
-    const cocokNomorClient = activeUsers.some((u) => {
-      const angkaU = String(u).replace(/\D/g, "");
-      return angkaU && (angkaLawan === angkaU || jidLawan.includes(angkaU));
-    });
+    //
+    // 🔴 PEMETAAN LID DIPAKAI DI SINI, dan tanpa itu baris ini adalah bug besar.
+    //
+    // WhatsApp memigrasi sebagian akun ke LID, dan LID **tidak memuat satu pun
+    // digit nomor telepon**. Client `6281236405859` muncul di protokol sebagai
+    // `136747530891451@lid`. Dua syarat di bawah sama-sama mustahil terpenuhi
+    // untuk bentuk itu:
+    //
+    //   angkaLawan === "6281236405859"      -> "136747530891451" !== itu
+    //   jidLawan.includes("6281236405859")  -> tidak ada nomor telepon di LID
+    //
+    // Akibatnya CLIENT SENDIRI ditolak sebagai orang asing dan tidak pernah
+    // dilayani. `petaLid` (lihat muatPetaLid) membangun terjemahannya dari
+    // `creds.me.lid` tiap sesi yang sudah tersimpan di disk.
+    //
+    // Bentuk `:NN` sesekali ikut terbawa di participant (nomor device); ia
+    // dibuang sebelum dipetakan, karena lid di creds disimpan tanpa device.
+    //
+    // Bentuk ber-device (`136747530891451:45@lid`) muncul di creds.json, dan
+    // `msg.key.participant` bisa membawa bentuk yang sama. Karena itu
+    // perbandingan dilakukan pada ANGKA-nya saja, bukan string JID penuh —
+    // persis alasan yang sama dengan kenapa `chatDenganBot` memakai angka.
+    const jidLawanTanpaDevice = String(jidLawan || "").split(":")[0];
+    const nomorDariLid = petaLid.get(jidLawanTanpaDevice) || null;
+    const angkaLidLawan = jidLawanTanpaDevice.split("@")[0];
 
-    // Grup SELALU ditolak. Bot tidak pernah jadi anggota grup, dan kalau ia
-    // sampai menerima pesan grup, membalasnya berarti bicara di depan banyak
-    // orang — persis kesalahan yang sedang kita tutup.
+    const cocokNomorClient =
+      Boolean(nomorDariLid) ||
+      [...petaLid.keys()].some((l) => l.split(":")[0] === angkaLidLawan) ||
+      activeUsers.some((u) => {
+        const angkaU = String(u).replace(/\D/g, "");
+        return angkaU && (angkaLawan === angkaU || jidLawan.includes(angkaU));
+      });
+
+    // Grup: DIBACA, TIDAK PERNAH DIBALAS.
+    //
+    // Dulu baris ini langsung menolak. Itu membuang sumber sinyal terpenting
+    // yang dimiliki client: grup adalah tempat penipuan paling sering masuk,
+    // dan justru di sanalah bot paling berguna. Link dan berkas berbahaya yang
+    // beredar di grup sekarang tetap dianalisis dan alertnya tetap dikirim —
+    // ke DM client, bukan ke grup.
+    //
+    // Yang tetap dilarang, dan tidak boleh dilonggarkan: bot TIDAK PERNAH
+    // mengirim pesan apa pun ke grup.
+    //
+    // Kenapa: bot bukan anggota grup, ia hanya ikut membaca lewat akun client.
+    // Membalas berarti bicara di depan semua orang dengan identitas client —
+    // mempermalukan pemilik akun dan membocorkan bahwa nomornya dipantau.
+    // Pertahanannya berlapis, bukan satu syarat:
+    //   1. `prosesGrup` hanya boleh sampai POST ke Core, tidak pernah ke
+    //      /webhook/chat (lihat gerbang `!diGrup` di cabang konsultasi).
+    //   2. POST ke Core mengirim `sender_id = reportTarget` — nomor client —
+    //      sehingga balasan Core selalu pergi ke DM client, bukan ke grup.
+    //   3. `dariGrup` di bawah tetap memaksa jalur konsultasi ditutup.
     const dariGrup = sender_id.endsWith("@g.us");
 
     // Pesan yang dikirim DARI nomor bot ke nomor lain (bukan self-chat).
     // Ini adalah balasan bot sendiri, atau pesan yang dikirim client dari
     // perangkat lain. Keduanya bukan konsultasi masuk.
-    const keluarKeOrangLain = isFromMe === true && !chatDenganBot;
+    //
+    // ⚠️  GRUP DIKECUALIKAN — dan ini pernah lolos dari analisis.
+    //
+    // Pesan di grup SELALU berstatus `fromMe` saat dilihat dari akun client:
+    // yang mengirim adalah perangkat client itu sendiri, sama seperti mengirim
+    // DM. Tanpa pengecualian ini, seluruh isi grup dibuang sebagai "pesan
+    // keluar" sebelum sempat diperiksa — jadi membuka grup untuk dibaca tidak
+    // akan menghasilkan apa pun, dan kita akan menyimpulkan lagi bahwa
+    // masalahnya ada di tempat lain.
+    //
+    // Balasan bot sendiri TIDAK bisa menyusup lewat celah ini: teks alert
+    // SENTINEL selalu dikirim ke nomor client sebagai DM (`@s.whatsapp.net`),
+    // tidak pernah ke `@g.us`. Dan kalau bot sampai mengirim ke grup, yang
+    // menangkapnya adalah larangan mengirim di `/api/send-message` — bukan
+    // gerbang ini.
+    const keluarKeOrangLain =
+      isFromMe === true && !chatDenganBot && !dariGrup;
+
+    // Grup bukan chat dengan bot, jadi `chatDenganBot` tidak pernah berlaku
+    // untuknya. Ia lolos lewat `prosesGrup`, dengan kewenangan yang lebih
+    // sempit: boleh diproses, tidak boleh dibalas.
+    //
+    // Sudah cukupkah "ada client tertaut" sebagai syarat? Ya, dan itu memang
+    // syarat yang tepat: `sender_id` grup hanya sampai ke bot kalau AKUN
+    // CLIENT ada di grup itu. Bot tidak pernah jadi anggota grup mana pun, jadi
+    // grup yang pesannya diterima bot PASTI berisi client tertaut. Kalau tidak
+    // ada client tertaut sama sekali, tidak ada tujuan alert yang sah.
+    const prosesGrup = dariGrup && activeUsers.length > 0;
 
     // Self-chat (`chatDenganBot`) LOLOS lebih dulu.
     //
@@ -1263,12 +1454,16 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
     // adalah nomor bot, dan nomor bot tidak pernah ada di activeUsers.
     // Uji sempat menangkapnya.
     const bukanChatDenganBot =
-      !chatDenganBot && (dariGrup || keluarKeOrangLain || !cocokNomorClient);
+      !chatDenganBot &&
+      !prosesGrup &&
+      (keluarKeOrangLain || !cocokNomorClient);
 
-    const alasanTolak = dariGrup
-      ? "pesan grup"
-      : keluarKeOrangLain
-        ? "pesan keluar (isFromMe) ke nomor lain"
+    const alasanTolak = keluarKeOrangLain
+      ? "pesan keluar (isFromMe) ke nomor lain"
+      : dariGrup
+        ? activeUsers.length > 0
+          ? "pesan grup (tidak dibalas)"
+          : "pesan grup tapi tidak ada client tertaut — tidak ada tujuan alert"
         : !cocokNomorClient
           ? "lawan bicara bukan nomor client tertaut"
           : "";
@@ -1397,11 +1592,50 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
           //
           // Aturan pemilihan (keputusan user): kalau client tertaut HANYA SATU,
           // tidak ada ambiguitas — pakai nomor itu. Kalau lebih dari satu, kita
-          // TIDAK menebak: tanpa pemetaan LID -> nomor yang andal, menebak
-          // berarti mengirim ancaman milik orang lain ke nomor yang salah.
-          // Lebih baik tidak mengirim dan mencatatnya di log.
+          // TIDAK menebak: menebak berarti mengirim ancaman milik orang lain ke
+          // nomor yang salah. Lebih baik tidak mengirim dan mencatatnya di log.
+          //
+          // 🔴 KECUALI DI GRUP. "Cuma satu client tertaut" BUKAN alasan untuk
+          // menyimpulkan pesan grup miliknya.
+          //
+          // Pesan grup yang sampai ke bot MEMBUKTIKAN client ada di grup itu —
+          // tapi kalau bot memantau satu client saja, bukti itu tidak
+          // membedakan apa-apa, dan justru di situlah tebakan jadi paling
+          // berbahaya: satu-satunya client tertaut menerima SELURUH ancaman
+          // dari SEMUA grupnya, termasuk grup yang tidak ada hubungannya
+          // dengan client itu. Peringatan palsu seperti itu adalah cara
+          // tercepat membuat orang berhenti mempercayai peringatan yang benar.
+          //
+          // Jadi di grup kita tidak menebak — kecuali pengirimnya sendiri
+          // client tertaut, yang bisa dikenali PERSIS (nomor telepon atau
+          // LID-nya). Di luar itu, cukup dicatat.
           let reportTarget = null;
-          if (activeUsers.length === 1) {
+          if (dariGrup) {
+            const p = String(msg.key?.participant || "");
+            const pTanpaDevice = p.split(":")[0];
+            const pAngka = pTanpaDevice.split("@")[0];
+            const nomorPengirim = petaLid.get(pTanpaDevice) || null;
+
+            reportTarget =
+              activeUsers.find((u) => {
+                const angkaU = String(u).replace(/\D/g, "");
+                return (
+                  angkaU &&
+                  (nomorPengirim === angkaU ||
+                    pAngka === angkaU ||
+                    (pTanpaDevice && pTanpaDevice.includes(angkaU)))
+                );
+              }) || null;
+
+            if (!reportTarget) {
+              console.log(
+                `[${sessionKey}] ℹ️  Link/file di grup '${groupName}' dari ` +
+                  `pengirim yang bukan client tertaut — dianalisis TIDAK ` +
+                  `dilakukan, karena tidak ada nomor yang berhak menerima ` +
+                  `alertnya.`,
+              );
+            }
+          } else if (activeUsers.length === 1) {
             reportTarget = activeUsers[0];
           } else if (activeUsers.length > 1) {
             const cocok = activeUsers.find(
@@ -1417,6 +1651,14 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
                 `(client tertaut: ${activeUsers.length}). ` +
                 `Tidak dikirim ke Core — laporannya akan hilang tanpa jejak ` +
                 `kalau diteruskan dengan sender_id yang salah.`,
+            );
+          } else if (dariGrup && ingatanGrup.has(sender_id)) {
+            // Satu percakapan grup = paling banyak satu laporan per 30 detik.
+            // Tanpa ini, satu link berbahaya yang dikirim ke grup berisi lima
+            // client tertaut menghasilkan lima laporan identik.
+            console.log(
+              `[${sessionKey}] ⏭️  Link/file di grup '${groupName}' dilewati — ` +
+                `grup ini baru saja dilaporkan (jeda ${INGATAN_GRUP_MS / 1000}s).`,
             );
           } else {
             console.log(
@@ -1466,6 +1708,34 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
         const isSelfChat = isFromMe && sender_id === selfJid;
         const dariBot = isFromMe === true;
 
+        // ⛔ GRUP TIDAK PERNAH MASUK KE SINI. Ini gerbang kedua setelah
+        // `prosesGrup`, dan sengaja dibuat berlapis.
+        //
+        // /webhook/chat membalas lewat /api/send-message, yang mengirim ke
+        // NOMOR CLIENT — jadi secara teknis balasannya tidak akan mendarat di
+        // grup. Tapi membiarkan pesan grup masuk ke sini tetap salah:
+        // percakapan grup bukan percakapan dengan bot, dan jawaban AI atas
+        // obrolan orang lain akan muncul sebagai DM tak diminta dari nomor
+        // client. Lebih baik tidak ada balasan sama sekali.
+        const diGrup = dariGrup;
+        const groupJid = diGrup ? sender_id : null;
+
+        // Menandai JID GRUP supaya pesan yang sama dari grup yang sama — yang
+        // sering dipancarkan ulang saat reconnect — tidak dianalisis berkali-kali.
+        //
+        // Ini juga penutup bug lama: ingatan di bawah dulu hanya menyimpan
+        // `msg_id`, dan **id pesan berumur pendek**. Saat bot reconnect dan
+        // Baileys memancarkan ulang pesan lama, id-nya tidak lagi ada di
+        // ingatan, jadi alert yang sama terkirim lagi. Bot utama memang sering
+        // reconnect, jadi ini bukan kejadian langka.
+        if (groupJid) {
+          if (ingatanGrup.has(groupJid)) clearTimeout(ingatanGrup.get(groupJid));
+          ingatanGrup.set(
+            groupJid,
+            setTimeout(() => ingatanGrup.delete(groupJid), INGATAN_GRUP_MS),
+          );
+        }
+
         // sender_id yang dikirim ke Core adalah TUJUAN BALASAN (Core memakainya
         // di send_alert_to_user), jadi harus nomor client — bukan JID bot
         // sendiri. Kalau tidak ada client tertaut, tidak ada yang bisa dibalas.
@@ -1481,6 +1751,11 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
           // balasan konsultasi menghasilkan log tambahan di sini.
           console.log(
             `[${sessionKey}] ⏭️  Pesan keluar (isFromMe) dilewati — bukan konsultasi masuk.`,
+          );
+        } else if (diGrup) {
+          console.log(
+            `[${sessionKey}] 🔇 Pesan grup dari ${senderName} dilewati untuk ` +
+              `konsultasi — bot tidak pernah membalas ke grup.`,
           );
         } else if (!chatTarget) {
           console.warn(
@@ -1548,6 +1823,22 @@ app.post("/api/send-message", authenticateApiKey, async (req, res) => {
     const targetJid = number.includes("@")
       ? number
       : `${number.replace(/\D/g, "")}@s.whatsapp.net`;
+
+    // Penjaga terakhir sebelum benar-benar terkirim. Sampai di sini berarti
+    // ada jalur di Sentinel Core yang mengirim dengan tujuan JID grup — dan
+    // itu tidak boleh pernah terjadi. Kegagalannya harus TERLIHAT (500 +
+    // baris log), bukan diabaikan diam-diam: kalau ini pernah terpicu, ada
+    // yang perlu diperbaiki di pemanggilnya.
+    if (targetJid.endsWith("@g.us")) {
+      console.error(
+        `[API] ⛔ DIBLOKIR: permintaan kirim ke GRUP ${targetJid}. ` +
+          `Alert SENTINEL hanya boleh dikirim ke nomor client.`,
+      );
+      return res.status(400).send({
+        error: "Pengiriman ke grup tidak diizinkan — alert hanya lewat DM client",
+      });
+    }
+
     console.log(`[API] Mengirim pesan ke ${targetJid}`);
     const sentMsg = await session.sock.sendMessage(targetJid, {
       text: message,
