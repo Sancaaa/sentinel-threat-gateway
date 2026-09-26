@@ -44,6 +44,9 @@ def core(monkeypatch, tmp_path):
     monkeypatch.setattr(dotenv, "load_dotenv", lambda *args, **kwargs: False)
     monkeypatch.setenv("SENTINEL_WEBHOOK_API_KEY", "offline-test-key")
     monkeypatch.setenv("SENTINEL_QUARANTINE_DIR", str(tmp_path / "quarantine"))
+    # Antrean persisten per uji: pekerjaan sisa satu uji tidak boleh
+    # "dipulihkan" di uji lain saat startup TestClient.
+    monkeypatch.setenv("SENTINEL_ANTREAN_DB", str(tmp_path / "antrean.sqlite"))
 
     def reject_network(*args, **kwargs):
         pytest.fail("Network access is forbidden in offline Core tests")
@@ -292,7 +295,9 @@ def test_error_logs_keep_stack_frames_without_exception_message(core, capsys, ro
     if route == "ingest":
         core.run_hermes_agent.side_effect = fail_in_external_service
         response = ingest(core)
-        handler = "process_threat_pipeline"
+        # Kegagalan Hermes kini ditangkap di tahap analisis (bukan menggagalkan
+        # seluruh pipeline), supaya ringkasan pemindai tetap bisa dikirim.
+        handler = "_analisis_pesan"
     else:
         core.generate_hermes_alert.side_effect = fail_in_external_service
         with TestClient(core.app) as client:

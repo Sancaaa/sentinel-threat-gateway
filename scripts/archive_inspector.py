@@ -300,7 +300,11 @@ def _periksa_tar(data: bytes) -> Dict[str, Any]:
     return hasil
 
 
-def periksa_arsip(path: str) -> Dict[str, Any]:
+# Jenis dari file_type.kenali_jenis (isi file) -> ekstensi pemeriksa.
+_EKSTENSI_DARI_JENIS = {"zip": ".zip", "rar": ".rar", "7z": ".7z", "tar": ".tar", "gzip": ".gz"}
+
+
+def periksa_arsip(path: str, jenis: str = None) -> Dict[str, Any]:
     """
     Baca daftar isi arsip TANPA mengekstrak ke disk.
 
@@ -316,7 +320,9 @@ def periksa_arsip(path: str) -> Dict[str, Any]:
     TIDAK PERNAH melempar.
     """
     nama = os.path.basename(path or "")
-    ext = ekstensi(nama)
+    # `jenis` (dari ISI file) mengalahkan ekstensi: ZIP yang dinamai `.docx` atau
+    # tanpa ekstensi tetap dibuka sebagai ZIP, bukan "tidak didukung".
+    ext = _EKSTENSI_DARI_JENIS.get(jenis) or ekstensi(nama)
 
     if ext not in ARSIP_DIDUKUNG:
         return {"ok": False, "error": f"bukan arsip yang didukung: {ext or '(tanpa ekstensi)'}"}

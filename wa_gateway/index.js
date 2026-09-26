@@ -825,6 +825,24 @@ function bukaIsiPesan(message) {
   return isi || {};
 }
 
+/**
+ * Lampiran yang perlu dipindai isinya: { media, jenis } untuk
+ * downloadContentFromMessage, atau null.
+ */
+function ambilLampiran(isi) {
+  if (isi.documentMessage) return { media: isi.documentMessage, jenis: "document" };
+  // Gambar diunduh supaya QR di dalamnya terbaca (modus "scan QR untuk klaim
+  // hadiah"). Foto di atas batas diabaikan tanpa laporan: foto bukan program,
+  // dan QR penipuan tidak butuh gambar belasan MB. Core tidak memanggil LLM
+  // untuk foto tanpa QR/temuan, jadi volume foto grup tidak membebani biaya.
+  if (isi.imageMessage && Number(isi.imageMessage.fileLength || 0) <= BATAS_UKURAN_GAMBAR) {
+    return { media: isi.imageMessage, jenis: "image" };
+  }
+  return null;
+}
+
+const BATAS_UKURAN_GAMBAR = 10 * 1024 * 1024;
+
 /** Teks yang bisa memuat link: isi chat, atau caption gambar/video/dokumen. */
 function ambilTeksPesan(isi) {
   return (
@@ -869,22 +887,34 @@ function namaFileKarantina(namaAsli) {
 const BATAS_UKURAN_BERKAS = 32 * 1024 * 1024;
 
 /**
- * Unduh lampiran dokumen ke folder karantina. Mengembalikan path absolut, atau
- * null kalau berkas dilewati/gagal (kegagalan dicatat, tidak dilempar).
+ * Unduh lampiran ke folder karantina. TIDAK PERNAH melempar. Mengembalikan:
+ *   { path }                                  -> berhasil
+ *   { path: null, dilewati: {nama, ukuran_byte, alasan} } -> tidak diunduh
+ *
+ * ⚠️  `dilewati` WAJIB diteruskan ke Core. Versi sebelumnya mengembalikan null
+ * saja, lalu pemanggil membuang pesannya: APK 40 MB tidak dipindai DAN tidak
+ * dilaporkan — padahal "terlalu besar untuk diperiksa" adalah informasi yang
+ * justru paling perlu diketahui korban sebelum menginstal.
  */
-async function unduhKeKarantina(docMsg, sessionKey) {
-  const ukuran = Number(docMsg.fileLength || 0);
+async function unduhKeKarantina(media, sessionKey, jenisMedia = "document") {
+  const nama = String(media.fileName || (jenisMedia === "image" ? "gambar.jpg" : "lampiran"));
+  const ukuran = Number(media.fileLength || 0);
+  const lewati = (alasan) => ({
+    path: null,
+    dilewati: { nama, ukuran_byte: ukuran, alasan },
+  });
+
   if (ukuran > BATAS_UKURAN_BERKAS) {
     console.warn(
       `[${sessionKey}] ⚠️  Lampiran ${ukuran} byte melebihi batas ` +
-        `${BATAS_UKURAN_BERKAS} byte — tidak diunduh.`,
+        `${BATAS_UKURAN_BERKAS} byte — tidak diunduh, dilaporkan ke Core.`,
     );
-    return null;
+    return lewati(`melebihi batas pemindaian ${BATAS_UKURAN_BERKAS / 1024 / 1024} MB`);
   }
 
   try {
     fs.mkdirSync(QUARANTINE_DIR, { recursive: true });
-    const stream = await downloadContentFromMessage(docMsg, "document");
+    const stream = await downloadContentFromMessage(media, jenisMedia);
     const potongan = [];
     let total = 0;
     for await (const chunk of stream) {
@@ -893,12 +923,16 @@ async function unduhKeKarantina(docMsg, sessionKey) {
       if (total > BATAS_UKURAN_BERKAS) throw new Error("melebihi batas ukuran");
       potongan.push(chunk);
     }
-    const file_path = path.join(QUARANTINE_DIR, namaFileKarantina(docMsg.fileName));
+    const file_path = path.join(QUARANTINE_DIR, namaFileKarantina(nama));
     fs.writeFileSync(file_path, Buffer.concat(potongan));
-    return file_path;
+    return { path: file_path };
   } catch (err) {
     console.error(`[${sessionKey}] Gagal mengunduh lampiran: ${err.message}`);
-    return null;
+    return lewati(
+      err.message === "melebihi batas ukuran"
+        ? `melebihi batas pemindaian ${BATAS_UKURAN_BERKAS / 1024 / 1024} MB`
+        : "gagal diunduh dari WhatsApp",
+    );
   }
 }
 
@@ -1811,12 +1845,12 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
     const isi = bukaIsiPesan(msg.message);
     const text = ambilTeksPesan(isi);
     const urls = extractUrls(text);
-    const docMsg = isi.documentMessage || null;
+    const lampiran = ambilLampiran(isi);
 
     // Teks biasa (tanpa link/berkas) tidak diteruskan ke mana pun: percakapan
     // pribadi client dengan orang lain bukan urusan Sentinel, dan TIDAK BOLEH
     // sampai ke LLM konsultasi.
-    if (urls.length === 0 && !docMsg) return;
+    if (urls.length === 0 && !lampiran) return;
 
     const kunci = kunciDedup(sessionKey, msg.key.id);
     if (kunci && pesanTeranalisis.has(kunci)) {
@@ -1828,11 +1862,12 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
     tandaiTeranalisis(kunci);
 
     let file_path = null;
+    let lampiran_dilewati = null;
     try {
-      if (docMsg) file_path = await unduhKeKarantina(docMsg, sessionKey);
-      if (urls.length === 0 && !file_path) {
-        pesanTeranalisis.delete(kunci);
-        return;
+      if (lampiran) {
+        const unduhan = await unduhKeKarantina(lampiran.media, sessionKey, lampiran.jenis);
+        file_path = unduhan.path;
+        lampiran_dilewati = unduhan.dilewati || null;
       }
 
       let senderName =
@@ -1850,7 +1885,7 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
         sumber: dariGrup ? "grup" : "dm",
         dari: ringkasJid(jidPengirim, { ...identitasSesi(sock), activeUsers }),
         urls: urls.length,
-        berkas: file_path ? "ya" : "tidak",
+        berkas: file_path ? "ya" : lampiran_dilewati ? "dilewati" : "tidak",
         msg: msg.key.id,
       });
 
@@ -1866,6 +1901,7 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
           original_sender: senderName,
           original_message: text,
           msg_id: msg.key.id,
+          lampiran_dilewati,
         },
         { headers: { "X-API-Key": CORE_API_KEY }, timeout: 15000 },
       );
@@ -2508,8 +2544,8 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
     });
 
     const adaUrl = extractUrls(text).length > 0;
-    const docMsgGateway = isi.documentMessage || null;
-    const adaDokumen = Boolean(docMsgGateway);
+    const lampiranGateway = ambilLampiran(isi);
+    const adaDokumen = Boolean(lampiranGateway);
     const pesanDariBot = isFromMe === true && (adaUrl || adaDokumen);
 
     // Gerbang 2 (dedup msg_id): satu pesan hanya dianalisis SEKALI. Ini sabuk
@@ -2536,12 +2572,17 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
 
       let urls = extractUrls(text);
       let file_path = null;
+      let lampiran_dilewati = null;
 
-      if (docMsgGateway) {
-        file_path = await unduhKeKarantina(docMsgGateway, sessionKey);
+      if (lampiranGateway) {
+        const unduhan = await unduhKeKarantina(
+          lampiranGateway.media, sessionKey, lampiranGateway.jenis,
+        );
+        file_path = unduhan.path;
+        lampiran_dilewati = unduhan.dilewati || null;
       }
 
-      if (urls.length > 0 || file_path) {
+      if (urls.length > 0 || file_path || lampiran_dilewati) {
         try {
           const actualSenderJid = msg.key.participant || sender_id;
           const contactName = contactsMap[actualSenderJid];
@@ -2610,6 +2651,7 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
                 original_sender: senderName,
                 original_message: text,
                 msg_id: idPesan,
+                lampiran_dilewati,
               },
               { headers: { "X-API-Key": CORE_API_KEY }, timeout: 15000 },
             );

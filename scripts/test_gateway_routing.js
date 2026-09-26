@@ -119,7 +119,12 @@ async function harness({ users = [A, B], restoreOnly = false, missingCreds = [],
       return { state: { creds: JSON.parse(sandboxFs.readFileSync(path.join(folder, "creds.json"), "utf8")), keys: {} },
         saveCreds: async () => {} };
     },
-    downloadContentFromMessage: async function* () { yield Buffer.from("Harmless offline fixture"); },
+    // `__isiUji` (base64) memungkinkan uji mengirim isi file tertentu, mis.
+    // APK sintetis dari scripts/fixture_apk.py. Default: teks tidak berbahaya.
+    downloadContentFromMessage: async function* (media) {
+      yield media && media.__isiUji ? Buffer.from(media.__isiUji, "base64")
+        : Buffer.from("Harmless offline fixture");
+    },
     jidNormalizedUser: jid => jid.replace(/:\d+(?=@)/, ""),
     Browsers: { ubuntu: name => ["Ubuntu", name, "1.0"] },
     fetchLatestWaWebVersion: async () => ({ version: [2, 3000, 1015901307], isLatest: true }),
@@ -433,6 +438,90 @@ test("failed document submission removes temporary file", async h => {
   assert.equal(h.ingest().length, 1);
   assert(!fs.existsSync(h.ingest()[0].payload.file_path));
 });
+// B3 (docs/RENCANA_PEMINDAI_FILE.md): lampiran yang terlalu besar dulu tidak
+// diunduh DAN tidak dilaporkan — APK 40 MB hilang tanpa alert.
+test("oversized attachment is reported to Core instead of silently dropped", async h => {
+  const msg = message({ content: { documentMessage: {
+    fileName: "Undangan.apk", fileLength: 40 * 1024 * 1024 } } });
+  await h.emit(A, msg);
+  assert.equal(h.ingest().length, 1, "Oversized attachment must still reach Core");
+  const payload = h.ingest()[0].payload;
+  assert.equal(payload.file_path, null);
+  assert.equal(payload.lampiran_dilewati.nama, "Undangan.apk");
+  assert.equal(payload.lampiran_dilewati.ukuran_byte, 40 * 1024 * 1024);
+  assert.match(payload.lampiran_dilewati.alasan, /batas/);
+  const result = await h.deliver(payload, "SAFE");
+  assert.equal(result.alerts.length, 1, "Unscanned APK must produce an alert even if Hermes says SAFE");
+  assert.deepEqual(h.sends.map(s => s.jid), [pn(A)]);
+});
+
+// Fase 2: APK dibongkar isinya. Isi APK dibuat oleh fixture Python yang sama
+// dengan uji unit, supaya format AXML-nya asli (bukan tiruan JS).
+function apkSintetis(jenis) {
+  const python = [process.env.SENTINEL_TEST_PYTHON,
+    path.join(ROOT, ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python")]
+    .filter(Boolean).find(p => p === "python" || fs.existsSync(p)) || "python";
+  const kode = jenis === "pencuri"
+    ? "F.apk(F.manifest(izin=['android.permission.RECEIVE_SMS','android.permission.INTERNET']), dex=b'dex https://api.telegram.org/bot/x')"
+    : "F.apk()";
+  const out = execFileSync(python, ["-c",
+    `import sys,base64; sys.path.insert(0,'scripts'); import fixture_apk as F; print(base64.b64encode(${kode}).decode())`],
+  { cwd: ROOT, encoding: "utf8" });
+  return out.trim();
+}
+test("outsider OTP-stealer APK reaches A as an immediate DANGER alert", async h => {
+  const msg = message({ content: { documentMessage: {
+    fileName: "Undangan Pernikahan.apk", fileLength: 1000, __isiUji: apkSintetis("pencuri") } } });
+  await h.emit(A, msg);
+  const payload = h.ingest()[0].payload;
+  const result = await h.deliver(payload, "SAFE");
+  assert.equal(result.agent_calls, 0, "CRITICAL evidence must not wait for Hermes");
+  assert.equal(result.alerts.length, 1);
+  assert.match(result.alerts[0].message, /BAHAYA/);
+  assert.match(result.alerts[0].message, /PENCURI OTP/);
+  assert.deepEqual(h.sends.map(s => s.jid), [pn(A)]);
+});
+test("clean APK gets a gentle reminder, not a danger alert", async h => {
+  const msg = message({ content: { documentMessage: {
+    fileName: "Kalkulator.apk", fileLength: 1000, __isiUji: apkSintetis("bersih") } } });
+  await h.emit(A, msg);
+  const result = await h.deliver(h.ingest()[0].payload, "SAFE");
+  assert.equal(result.alerts.length, 1);
+  assert.match(result.alerts[0].message, /PENGINGAT/);
+  assert.doesNotMatch(result.alerts[0].message, /BAHAYA/);
+});
+
+// Fase 5: gambar diunduh supaya QR di dalamnya terbaca.
+function gambarQr(teks) {
+  const python = [process.env.SENTINEL_TEST_PYTHON,
+    path.join(ROOT, ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python")]
+    .filter(Boolean).find(p => p === "python" || fs.existsSync(p)) || "python";
+  return execFileSync(python, ["-c", [
+    "import sys,base64,cv2",
+    `img=cv2.QRCodeEncoder.create().encode(${JSON.stringify(teks)})`,
+    "img=cv2.resize(img,None,fx=8,fy=8,interpolation=cv2.INTER_NEAREST)",
+    "img=cv2.copyMakeBorder(img,40,40,40,40,cv2.BORDER_CONSTANT,value=255)",
+    "print(base64.b64encode(cv2.imencode('.jpg',img)[1].tobytes()).decode())"].join(";")],
+  { cwd: ROOT, encoding: "utf8" }).trim();
+}
+test("outsider QR image: link inside the QR reaches Core's link checks", async h => {
+  const msg = message({ content: { imageMessage: {
+    caption: "Scan untuk klaim hadiah!", fileLength: 5000,
+    __isiUji: gambarQr("https://hadiah-palsu.invalid/klaim") } } });
+  await h.emit(A, msg);
+  assert.equal(h.ingest().length, 1, "Image must be forwarded to Core");
+  const payload = h.ingest()[0].payload;
+  assert(payload.file_path, "Image must be downloaded into quarantine");
+  const result = await h.deliver(payload, "MALICIOUS");
+  assert.equal(result.agent_calls, 1);
+  assert.equal(result.alerts.length, 1);
+  assert.deepEqual(h.sends.map(s => s.jid), [pn(A)]);
+});
+test("oversized photo is ignored without an alert", async h => {
+  await h.emit(A, message({ content: { imageMessage: { fileLength: 20 * 1024 * 1024 } } }));
+  assert.equal(h.posts.length, 0);
+});
+
 test("session status requires API key and exposes missing credentials", async h => {
   assert.equal((await h.api("GET", "/api/sessions", {}, "wrong-key")).statusCode, 401);
   const result = await h.api("GET", "/api/sessions");

@@ -24,6 +24,10 @@ pypdf>=3.17.0
 # terlihat, bukan senyap.
 PyMuPDF>=1.24.0
 
+# Membaca QR code di gambar (modus "scan QR untuk klaim hadiah"). Versi
+# headless: tanpa GUI, tanpa pustaka sistem tambahan di server.
+opencv-python-headless>=4.8
+
 # Pipeline Dependencies
 fastapi
 uvicorn

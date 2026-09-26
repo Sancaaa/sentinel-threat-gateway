@@ -528,6 +528,10 @@ def _call_llm(messages: list, max_tokens: int = 500, tools: list = None):
                 api_key=PANITIA_API_KEY,
                 base_url=PANITIA_BASE_URL,
                 timeout=15,
+                # Default SDK = 2 retry: saat API Panitia lambat, satu panggilan
+                # bisa tertahan ± 45 dtk sebelum failover ke DeepSeek. Satu
+                # retry cukup untuk gangguan sesaat; sisanya biar failover.
+                max_retries=LLM_MAX_RETRIES,
             )
             kwargs = {
                 "model": PANITIA_MODEL,
@@ -559,6 +563,7 @@ def _call_llm(messages: list, max_tokens: int = 500, tools: list = None):
             api_key=DEEPSEEK_API_KEY,
             base_url=DEEPSEEK_BASE_URL,
             timeout=30,
+            max_retries=LLM_MAX_RETRIES,
         )
         kwargs = {
             "model": DEEPSEEK_MODEL,
@@ -628,6 +633,9 @@ ATURAN KETAT:
 # menghabiskan kuota API. 6 langkah cukup untuk pola penyelidikan yang wajar.
 MAX_AGENT_STEPS = 6
 
+# Batas retry client OpenAI (default SDK = 2). Lihat _call_llm.
+LLM_MAX_RETRIES = 1
+
 
 def _summarize_tool_result(name: str, result: dict) -> str:
     """Ringkasan satu baris hasil tool untuk log terminal (bukan untuk LLM)."""
@@ -689,11 +697,16 @@ def _parse_agent_status(text: str) -> tuple:
     return None, ""
 
 
+class _BatasWaktuHabis(Exception):
+    """Batas waktu agent habis (bukan kegagalan LLM)."""
+
+
 def run_hermes_agent(
     initial_context: dict,
     allowed_tools: list = None,
     max_steps: int = MAX_AGENT_STEPS,
     fallback_scan_json: dict = None,
+    batas_waktu_detik: float = None,
 ) -> dict:
     """
     Jalankan Hermes sebagai agent: LLM memilih tool, mengumpulkan bukti, menyimpulkan.
@@ -772,8 +785,20 @@ def run_hermes_agent(
     MAX_ERROR_SAMA = 2
     gagal_berulang = {}
 
+    # Batas waktu keras dari pipeline (BATAS_HERMES_DETIK di main.py). Dicek
+    # sebelum SETIAP panggilan LLM, supaya thread ini berhenti membakar kuota
+    # setelah pipeline berhenti menunggunya.
+    import time as _time
+    # `is not None`, bukan truthiness: 0 berarti "sudah habis", bukan "tanpa batas".
+    tenggat = (_time.monotonic() + batas_waktu_detik) if batas_waktu_detik is not None else None
+
+    def _cek_batas_waktu():
+        if tenggat is not None and _time.monotonic() >= tenggat:
+            raise _BatasWaktuHabis()
+
     try:
         for step in range(1, max_steps + 1):
+            _cek_batas_waktu()
             response = _call_llm(messages, max_tokens=900, tools=schemas)
             choice = response.choices[0]
             msg = choice.message
@@ -912,6 +937,7 @@ def run_hermes_agent(
                 "Anda sekarang, diakhiri baris 'STATUS: ...'."
             ),
         })
+        _cek_batas_waktu()
         response = _call_llm(messages, max_tokens=900)
         text = (response.choices[0].message.content or "").strip()
         status, reason = _parse_agent_status(text)
@@ -926,6 +952,15 @@ def run_hermes_agent(
             "steps_used": max_steps + 1,
             "fell_back": False,
         }
+
+    except _BatasWaktuHabis:
+        # Pemanggil (pipeline) sudah berhenti menunggu dan memakai ringkasan
+        # pemindai. Jangan panggil LLM lagi untuk fallback — itu hanya biaya
+        # untuk jawaban yang tidak akan dibaca siapa pun.
+        print(f"      [HERMES] Batas waktu {batas_waktu_detik:.0f} dtk habis — berhenti.")
+        return {"ok": False, "alert": None, "status": None, "reason": "batas waktu",
+                "trace": trace, "steps_used": len(trace), "fell_back": False,
+                "timed_out": True}
 
     except Exception as e:
         # Detail mentah HANYA ke log server — bisa memuat potongan kunci API.

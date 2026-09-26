@@ -99,6 +99,37 @@ jobs:
       - name: Uji kontrak status Core
         run: python -m pytest scripts/test_status_contract.py -q
 
+      # Pemindai ISI file (docs/RENCANA_PEMINDAI_FILE.md): jenis file dari isi,
+      # penyamaran, vonis VirusTotal yang jujur, privasi unggahan, dan
+      # pembongkar per jenis. Hanya sampel buatan sendiri, tanpa jaringan.
+      - name: Uji pemindai isi file
+        run: python -m pytest scripts/test_file_scanner.py -q
+
+      # APK dibongkar tanpa dijalankan: izin SMS, bot Telegram, Aksesibilitas,
+      # ikon tersembunyi. APK sintetis (manifest AXML asli, tanpa kode jahat).
+      - name: Uji pembongkar APK
+        run: python -m pytest scripts/test_apk_inspector.py -q
+
+      # HTML login palsu, isi aktif PDF (termasuk di object stream), arsip
+      # rekursif + bom kompresi + sandi dari pesan, Office (template jarak
+      # jauh, DDE, objek tersisip, makro format lama), skrip berbahaya.
+      - name: Uji isi HTML, PDF, arsip, Office, skrip
+        run: python -m pytest scripts/test_konten_file.py -q
+
+      # ClamAV (server tiruan: semua keadaan protokol) + MalwareBazaar. Uji
+      # clamd sungguhan ada di job `test-clamav`.
+      - name: Uji klien ClamAV & MalwareBazaar
+        run: python -m pytest scripts/test_clamav.py -q
+
+      # QR di gambar: link di dalam QR dicek; foto biasa senyap tanpa LLM.
+      - name: Uji pembaca QR di gambar
+        run: python -m pytest scripts/test_qr.py -q
+
+      # Batas analisis bersamaan (K7) dan antrean persisten: pekerjaan yang
+      # tertinggal saat Core mati dijalankan ulang; poison job tidak diulang.
+      - name: Uji skala & antrean persisten
+        run: python -m pytest scripts/test_skala.py -q
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -113,6 +144,52 @@ jobs:
         env:
           SENTINEL_TEST_PYTHON: python
         run: node scripts/test_gateway_routing.js
+
+  # ClamAV SUNGGUHAN (bukan tiruan). clamd dijalankan hanya dengan database
+  # uji scripts/clamav_uji/ — deterministik, tanpa freshclam (server ClamAV
+  # membatasi unduhan dari IP runner bersama) dan tanpa menunggu 300 MB.
+  # Yang diuji: protokol INSTREAM nyata, pembongkaran ZIP oleh clamd, file
+  # berganti nama, EICAR, dan jalur lengkap pemindai file SENTINEL.
+  test-clamav:
+    name: Uji ClamAV sungguhan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Pasang dependensi
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest httpx
+
+      - name: Pasang dan jalankan clamd dengan database uji
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clamav-daemon netcat-openbsd
+          sudo systemctl stop clamav-freshclam clamav-daemon || true
+          cat > /tmp/clamd-uji.conf <<KONF
+          DatabaseDirectory $GITHUB_WORKSPACE/scripts/clamav_uji
+          TCPSocket 3310
+          TCPAddr 127.0.0.1
+          StreamMaxLength 40M
+          Foreground yes
+          LogFile /tmp/clamd-uji.log
+          KONF
+          clamd -c /tmp/clamd-uji.conf &
+          for i in $(seq 1 60); do
+            if printf 'zPING\0' | nc -q1 127.0.0.1 3310 | grep -q PONG; then echo "clamd siap"; exit 0; fi
+            sleep 1
+          done
+          echo "clamd tidak siap"; cat /tmp/clamd-uji.log; exit 1
+
+      - name: Uji ClamAV sungguhan
+        env:
+          SENTINEL_CLAMD_NYATA: "127.0.0.1:3310"
+        run: python -m pytest scripts/test_clamav.py -q -rs
 
   test-berapi:
     name: Uji yang butuh API key
