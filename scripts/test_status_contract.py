@@ -1,0 +1,288 @@
+"""Offline acceptance tests for CX-1..CX-4.
+
+Run: python -m pytest scripts/test_status_contract.py -q
+Loads the real Core module and exercises its FastAPI routes/background tasks.
+Only external scanners, LLM and delivery are substituted; no .env is loaded.
+"""
+import asyncio
+import importlib.util
+import itertools
+import logging
+import os
+from pathlib import Path
+import sys
+import threading
+from unittest.mock import Mock
+
+import dotenv
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+import httpx
+import pytest
+import requests
+from starlette.background import BackgroundTask
+
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+OWNER = "628111000001"
+MESSAGE_ID = "CX-offline-message-001"
+PRIVATE_MESSAGE = "private fixture content that must not appear in logs"
+CORE_STATUSES = ("SAFE", "SUSPICIOUS", "HIGH", "CRITICAL")
+
+
+def load_core():
+    spec = importlib.util.spec_from_file_location("sentinel_core_under_test", ROOT / "main.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def core(monkeypatch, tmp_path):
+    monkeypatch.setattr(dotenv, "load_dotenv", lambda *args, **kwargs: False)
+    monkeypatch.setenv("SENTINEL_WEBHOOK_API_KEY", "offline-test-key")
+    monkeypatch.setenv("SENTINEL_QUARANTINE_DIR", str(tmp_path / "quarantine"))
+
+    def reject_network(*args, **kwargs):
+        pytest.fail("Network access is forbidden in offline Core tests")
+
+    monkeypatch.setattr(requests.sessions.Session, "request", reject_network)
+    # TestClient uses its own in-process transport and remains available.
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", reject_network)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", reject_network)
+    module = load_core()
+    monkeypatch.setattr(module, "analyze_url_heuristics", Mock(return_value={"risk_verdict": "LOW_RISK"}))
+    monkeypatch.setattr(module, "check_url_safebrowsing", Mock(return_value={"is_threat": False}))
+    monkeypatch.setattr(module, "_sinyal_rantai_redirect", Mock(return_value=[]))
+    monkeypatch.setattr(module, "run_hermes_agent", Mock(return_value={
+        "ok": True, "alert": "Synthetic report", "status": "SAFE",
+        "reason": "fixture", "trace": [], "steps_used": 1, "fell_back": False,
+    }))
+    monkeypatch.setattr(module, "send_alert_to_user", Mock(return_value={"ok": True}))
+    monkeypatch.setattr(module, "generate_hermes_alert", Mock(return_value="Synthetic consultation"))
+    monkeypatch.setattr(module.chat_guard, "periksa", Mock(return_value={"boleh": True}))
+    return module
+
+
+def ingest(core, **overrides):
+    payload = {
+        "sender_id": OWNER, "platform": "whatsapp",
+        "urls": ["https://sentinel-fixture.invalid/example"],
+        "original_message": PRIVATE_MESSAGE, "msg_id": MESSAGE_ID,
+    }
+    payload.update(overrides)
+    with TestClient(core.app) as client:
+        return client.post("/webhook/ingest", json=payload,
+                           headers={"X-API-Key": "offline-test-key"})
+
+
+def attachment(core, name="fixture.bin"):
+    folder = Path(core.QUARANTINE_DIR)
+    folder.mkdir(parents=True, exist_ok=True)
+    file = folder / name
+    file.write_bytes(b"Harmless offline fixture")
+    return file
+
+
+@pytest.mark.parametrize("status,expected_risk,alerts", [
+    ("MALICIOUS", "HIGH", 1), ("UNKNOWN", "SUSPICIOUS", 1),
+    ("HIGH", "SUSPICIOUS", 1), ("CRITICAL", "SUSPICIOUS", 1),
+    ("", "SUSPICIOUS", 1), ("SUSPICIOUS", "SUSPICIOUS", 1),
+    ("SAFE", "SAFE", 0), (None, "SAFE", 0),
+])
+def test_agent_status_controls_delivery(core, status, expected_risk, alerts, capsys):
+    core.run_hermes_agent.return_value["status"] = status
+    assert ingest(core).status_code == 200
+    core.run_hermes_agent.assert_called_once()
+    assert core.send_alert_to_user.call_count == alerts
+    if alerts:
+        core.send_alert_to_user.assert_called_once_with(OWNER, "whatsapp", "Synthetic report", MESSAGE_ID)
+    assert f"Status {expected_risk}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("status", ["SAFE", "SUSPICIOUS", "MALICIOUS", "UNKNOWN", None])
+def test_agent_never_downgrades_deterministic_critical(core, status, capsys):
+    core.check_url_safebrowsing.return_value = {"is_threat": True}
+    core.run_hermes_agent.return_value["status"] = status
+    assert ingest(core).status_code == 200
+    core.send_alert_to_user.assert_called_once()
+    assert "Status CRITICAL" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("left,right", list(itertools.product(CORE_STATUSES, repeat=2)))
+def test_worse_all_core_pairs(core, left, right):
+    expected = CORE_STATUSES[max(CORE_STATUSES.index(left), CORE_STATUSES.index(right))]
+    assert core._worse(left, right) == expected
+
+
+@pytest.mark.parametrize("left,right,expected", [
+    ("SAFE", "MALICIOUS", "HIGH"), ("MALICIOUS", "SAFE", "HIGH"),
+    ("SAFE", "unknown", "SUSPICIOUS"), ("unknown", "SAFE", "SUSPICIOUS"),
+    ("unknown", "CRITICAL", "CRITICAL"), ("HIGH", "unknown", "HIGH"),
+    ("SAFE", None, "SAFE"), ("CRITICAL", None, "CRITICAL"),
+])
+def test_worse_handles_hermes_and_unknown_statuses(core, left, right, expected):
+    assert core._worse(left, right) == expected
+
+
+def test_unknown_status_warns_without_logging_untrusted_text(core, caplog):
+    core.run_hermes_agent.return_value["status"] = PRIVATE_MESSAGE
+    with caplog.at_level(logging.WARNING):
+        assert ingest(core).status_code == 200
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("SUSPICIOUS" in item and MESSAGE_ID in item for item in warnings)
+    assert PRIVATE_MESSAGE not in caplog.text
+
+
+@pytest.mark.parametrize("kind", ["pipeline", "chat"])
+def test_background_work_runs_outside_event_loop(core, kind):
+    worker_threads = []
+    events = []
+
+    def external_work(*args, **kwargs):
+        worker_threads.append(threading.get_ident())
+        events.append("worker")
+        return {"ok": True, "status": "SAFE", "alert": "fixture", "trace": []} if kind == "pipeline" else "fixture"
+
+    if kind == "pipeline":
+        core.run_hermes_agent.side_effect = external_work
+        task = BackgroundTask(core.process_threat_pipeline, OWNER, "whatsapp", msg_id=MESSAGE_ID)
+    else:
+        core.generate_hermes_alert.side_effect = external_work
+        task = BackgroundTask(core.process_chat_reply, core.ChatPayload(
+            sender_id=OWNER, platform="whatsapp", message=PRIVATE_MESSAGE, msg_id=MESSAGE_ID))
+
+    async def scenario():
+        loop_thread = threading.get_ident()
+        asyncio.get_running_loop().call_soon(events.append, "heartbeat")
+        await task()
+        assert worker_threads and worker_threads[0] != loop_thread
+        assert events.index("heartbeat") < events.index("worker")
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_quarantine_startup_ignores_cwd(core, monkeypatch, tmp_path, relative):
+    intended = tmp_path / "configured-quarantine"
+    configured = os.path.relpath(intended, ROOT) if relative else str(intended)
+    elsewhere = tmp_path / "different-cwd"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setenv("SENTINEL_QUARANTINE_DIR", configured)
+    reloaded = load_core()
+    assert Path(reloaded.QUARANTINE_DIR).resolve() == intended.resolve()
+    assert intended.is_dir()
+
+
+def test_default_quarantine_is_project_relative(core, monkeypatch, tmp_path):
+    monkeypatch.delenv("SENTINEL_QUARANTINE_DIR")
+    monkeypatch.chdir(tmp_path)
+    reloaded = load_core()
+    assert Path(reloaded.QUARANTINE_DIR) == ROOT / "quarantine"
+
+
+def test_quarantine_accepts_existing_internal_file(core):
+    file = attachment(core)
+    assert core.validate_file_path(str(file)) == str(file.resolve())
+
+
+@pytest.mark.parametrize("kind", ["outside", "traversal", "sibling_prefix", "missing", "directory"])
+def test_quarantine_rejects_invalid_paths(core, tmp_path, kind):
+    folder = Path(core.QUARANTINE_DIR)
+    folder.mkdir(exist_ok=True)
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"Do not read or delete")
+    sibling = tmp_path / "quarantine-other"
+    sibling.mkdir()
+    (sibling / "outside.bin").write_bytes(b"Do not read or delete")
+    candidate = {
+        "outside": outside, "traversal": folder / ".." / "outside.bin",
+        "sibling_prefix": sibling / "outside.bin", "missing": folder / "missing.bin",
+        "directory": folder,
+    }[kind]
+    response = ingest(core, file_path=str(candidate))
+    assert response.status_code == (404 if kind in {"missing", "directory"} else 400)
+    core.run_hermes_agent.assert_not_called()
+    assert outside.exists()
+
+
+def test_quarantine_rejects_symlink_escape(core, tmp_path):
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"Do not read or delete")
+    folder = Path(core.QUARANTINE_DIR)
+    folder.mkdir(exist_ok=True)
+    link = folder / "link.bin"
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        pytest.skip("Creating symlinks requires OS permission")
+    with pytest.raises(HTTPException) as error:
+        core.validate_file_path(str(link))
+    assert error.value.status_code == 400
+    assert outside.exists()
+
+
+@pytest.mark.parametrize("outcome", ["safe", "alert", "agent_error", "scanner_error", "delivery_rejected", "delivery_error"])
+def test_pipeline_cleans_quarantine_on_every_exit(core, outcome):
+    file = attachment(core)
+    if outcome != "safe":
+        core.run_hermes_agent.return_value["status"] = "SUSPICIOUS"
+    if outcome == "agent_error":
+        core.run_hermes_agent.side_effect = RuntimeError("Synthetic agent failure")
+    elif outcome == "scanner_error":
+        core.analyze_url_heuristics.side_effect = RuntimeError("Synthetic scanner failure")
+    elif outcome == "delivery_rejected":
+        core.send_alert_to_user.return_value = {"ok": False, "status_code": 503, "kategori": "ditolak"}
+    elif outcome == "delivery_error":
+        core.send_alert_to_user.side_effect = RuntimeError("Synthetic delivery failure")
+    assert ingest(core, file_path=str(file)).status_code == 200
+    assert not file.exists()
+
+
+def test_direct_pipeline_cannot_delete_outside_quarantine(core, tmp_path):
+    file = tmp_path / "outside.bin"
+    file.write_bytes(b"Do not delete")
+    asyncio.run(BackgroundTask(core.process_threat_pipeline, OWNER, "whatsapp", file_path=str(file))())
+    assert file.exists()
+    core.run_hermes_agent.assert_not_called()
+
+
+def test_cleanup_revalidates_path_after_analysis(core, monkeypatch, tmp_path):
+    file = attachment(core)
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"Do not delete")
+    resolve = os.path.realpath
+    unlink = Mock()
+
+    def agent(*args, **kwargs):
+        # Simulate a directory/symlink substitution after the initial validation.
+        monkeypatch.setattr(os.path, "realpath", lambda p: str(outside) if os.fspath(p) == str(file) else resolve(p))
+        return {"ok": True, "status": "SAFE", "alert": "fixture", "trace": []}
+
+    core.run_hermes_agent.side_effect = agent
+    # Check both common unlink entry points without touching unrelated test files.
+    with monkeypatch.context() as deletion_patch:
+        deletion_patch.setattr(os, "remove", unlink)
+        deletion_patch.setattr(os, "unlink", unlink)
+        assert ingest(core, file_path=str(file)).status_code == 200
+    unlink.assert_not_called()
+    assert outside.exists()
+
+
+def test_lifecycle_logs_correlate_without_chat_content(core, capsys):
+    assert ingest(core).status_code == 200
+    with TestClient(core.app) as client:
+        response = client.post("/webhook/chat", json={
+            "sender_id": OWNER, "platform": "whatsapp", "message": PRIVATE_MESSAGE, "msg_id": "CX-chat-002",
+        }, headers={"X-API-Key": "offline-test-key"})
+    assert response.status_code == 200
+    output = capsys.readouterr().out
+    assert MESSAGE_ID in output and "CX-chat-002" in output
+    assert PRIVATE_MESSAGE[:30] not in output
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-q"]))
