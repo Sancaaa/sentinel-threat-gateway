@@ -2,7 +2,7 @@
 
 **Tanggal:** 2026-09-26
 **Cakupan:** `wa_gateway/index.js` (Baileys), `main.py` (Sentinel Core), alur ke Hermes
-**Status kode:** belum ada perubahan, laporan ini hanya berisi temuan
+**Status kode:** ✅ **sudah diperbaiki** di branch `dev/rama` (8 commit, sudah di-push). Detailnya ada di bagian [Pembaruan: perbaikan yang sudah dikerjakan](#pembaruan-perbaikan-yang-sudah-dikerjakan) di akhir laporan. Nomor baris di bagian temuan merujuk ke kode lama (`9e46af8`).
 
 ---
 
@@ -163,3 +163,139 @@ Hermes **tidak rusak**. Untuk pesan dari orang asing maupun grup, log `[Pipeline
 5. **Proses semua isi `m.messages`**, bukan hanya yang pertama.
 6. **Pertahankan pemblokiran kirim ke grup** di `/api/send-message`. Jangan ikuti pendekatan `d06acd3` yang mengirim alert ke grup.
 7. (Opsional) Ubah pemanggilan HTTP sinkron di pipeline menjadi `asyncio.to_thread` atau `httpx.AsyncClient`.
+
+---
+
+## Pembaruan: perbaikan yang sudah dikerjakan
+
+**Branch:** `dev/rama` (sudah di-push ke `origin`; belum digabung ke `main`, jadi belum ter-deploy)
+**Pelaksana:** Claude (gateway, review, integrasi) dan Codex (Core Python, uji). Pembagiannya ada di `docs/PEMBAGIAN_TUGAS_DEV_RAMA.md`.
+**Temuan pelengkap:** `docs/INVESTIGASI_MONITORING_WHATSAPP.md` (laporan Codex; poin 6–9 ikut diperbaiki).
+
+### Daftar commit
+
+| Commit | Isi | Pelaksana |
+|---|---|---|
+| `939b907` | Laporan ini | Claude |
+| `153e1a4` | Pembagian tugas dan kontrak antarmuka gateway ↔ Core | Claude |
+| `f608f1f` | Gateway: pemantauan semua pesan masuk, grup, pemulihan sesi, dedup, lampiran, celah `/stopSentinel` | Claude |
+| `1826cef` | Core: kontrak status Hermes, pipeline di threadpool, karantina dari root proyek | Codex, direview Claude |
+| `9cc8ec6` | Gateway: deteksi link tanpa `http`/`www`, normalisasi skema | Claude |
+| `72bdc85` | Core: log stack frame saat error, tanpa pesan error | Codex, direview Claude |
+| `1cc081b` | Uji penerimaan gateway end-to-end dan CI | Dimulai Codex, diselesaikan Claude |
+| `297087c` | Laporan investigasi Codex | Codex |
+
+### Status setiap temuan
+
+| Temuan | Status | Commit |
+|---|---|---|
+| Akar masalah 1: link dari orang asing ditolak Gerbang 0 | ✅ Diperbaiki | `f608f1f` |
+| Akar masalah 2: link di grup tidak dikirim ke Core | ✅ Diperbaiki | `f608f1f` |
+| Akar masalah 3: sesi client mati setelah restart | ✅ Diperbaiki | `f608f1f` |
+| Sekunder 1: file disimpan di luar karantina (HTTP 400) | ✅ Diperbaiki | `f608f1f`, `1826cef` |
+| Sekunder 2: pesan sementara, sekali-lihat, dan caption tidak terbaca | ✅ Diperbaiki | `f608f1f` |
+| Sekunder 3: hanya `m.messages[0]` yang diproses | ✅ Diperbaiki | `f608f1f` |
+| Sekunder 4: event loop FastAPI tertahan | ✅ Diperbaiki | `1826cef` |
+| Codex #6: obrolan grup menahan pemindaian 30 detik | ✅ Diperbaiki | `f608f1f` |
+| Codex #7: vonis MALICIOUS dari Hermes dibuang | ✅ Diperbaiki | `1826cef` |
+| **Baru:** siapa pun bisa `/stopSentinel` nomor orang lain atau me-logout bot | ✅ Diperbaiki | `f608f1f` |
+| **Baru:** `/stopSentinel` tidak benar-benar menutup socket client | ✅ Diperbaiki | `f608f1f` |
+| **Baru:** link tanpa `http`/`www` tidak terdeteksi | ✅ Diperbaiki | `9cc8ec6` |
+| **Baru:** link `www.` terdeteksi tapi gagal dianalisis Core | ✅ Diperbaiki | `9cc8ec6` |
+| **Baru:** pesan yang masuk saat sesi offline (`append`) tidak diproses | ✅ Diperbaiki | `f608f1f` |
+
+### Detail perubahan gateway (`wa_gateway/index.js`)
+
+**1. Jalur gateway dan client dipisah** (`f608f1f`)
+
+Dulu kedua jenis sesi memakai Gerbang 0 yang sama, yang menanyakan "apakah pengirim client tertaut?". Sekarang ada dua fungsi terpisah:
+
+- `tanganiPesanClient`: pemantauan pasif di akun client. Pemilik perlindungan **selalu** `sessionKey`, dan pengirim boleh siapa saja. Aturannya:
+  - Pesan yang dikirim client sendiri (`fromMe`) dilewati, karena bukan ancaman bagi dirinya.
+  - Pesan dari nomor bot utama, baik dalam bentuk nomor maupun LID, dilewati (`dariBotUtama`). Tanpa ini alert akan dipindai ulang dan terjadi loop.
+  - Teks tanpa link atau file tidak dikirim ke mana pun, termasuk tidak ke LLM konsultasi.
+  - `status@broadcast` dan `@newsletter` dilewati.
+  - Nomor yang sudah dihentikan (tidak ada di `activeUsers`) tidak diproses, walaupun socket-nya masih mengirim event.
+- `tanganiPesanGateway`: perintah, konsultasi, dan link yang dikirim client ke bot untuk dicek. Tujuan laporan ditentukan dari identitas yang dikenali persis (terjemahan LID, lalu nomor), tidak lagi dari urutan `activeUsers`. Grup tidak dilayani di jalur ini.
+
+**2. Laporan grup** (`f608f1f`)
+
+Laporan untuk pesan grup dikirim ke `sessionKey` lewat DM, tidak pernah ke grup. Pemblokiran kirim ke `@g.us` di `/api/send-message` tetap dipertahankan. Kalau ada dua client di grup yang sama, keduanya menerima alert masing-masing.
+
+**3. Pemulihan sesi dan status** (`f608f1f`)
+
+- `pulihkanSesiClient()` saat startup menghidupkan lagi setiap nomor di `activeUsers` yang punya `creds.json`. Setiap sesi dijeda 3 detik supaya tidak memancing 428/429 dari WhatsApp. Nomor tanpa kredensial dicatat di log dan ditandai `tanpa-kredensial`.
+- `GET /api/sessions` (dilindungi API key) menampilkan status koneksi setiap akun.
+- Kalau client mencabut perangkat dari HP-nya (401), ia dikeluarkan dari `activeUsers` dan diberi tahu lewat DM.
+
+**4. `/stopSentinel`: celah keamanan dan penghentian yang sebenarnya** (`f608f1f`)
+
+- **Otorisasi.** Pemilik nomor bot (pesan `fromMe`) boleh menghentikan nomor mana pun, termasuk "stop semua". Client hanya boleh menghentikan **nomornya sendiri**, dikenali lewat nomor atau LID. Permintaan lain ditolak dan dicatat sebagai `STOP-DITOLAK`. Sebelumnya siapa pun yang chat ke bot bisa mematikan perlindungan orang lain atau me-logout bot utama.
+- **`hentikanSesiClient()`**: melepas semua listener, menjalankan `logout()` untuk mencabut perangkat dari akun client, lalu menghapus folder kredensial. Sebelumnya socket tetap hidup dan akun client tetap dibaca. "Stop semua" juga menghentikan sesi client yang sudah tertaut.
+
+**5. Dedup** (`f608f1f`)
+
+- Kunci dedup sekarang `sessionKey:msg_id`, bukan `msg_id` saja, supaya setiap client di grup yang sama tetap diproses.
+- `ingatanGrup` (jeda 30 detik per grup) dihapus.
+- Kalau POST ke Core gagal, tanda dedup dilepas lagi (supaya bisa dicoba ulang) dan berkas yang sudah diunduh dihapus.
+
+**6. Cakupan pesan dan lampiran** (`f608f1f`)
+
+- Semua isi `m.messages` diproses. Satu pesan yang gagal tidak menghentikan pesan lain.
+- Jenis event yang diproses: `notify`, dan `append` yang berumur ≤ 24 jam. Baileys rc14 mengirim pesan yang tertunda saat offline sebagai `append` (`node.attrs.offline ? 'append' : 'notify'`), dan itu justru pesan yang masuk selama restart.
+- `bukaIsiPesan()` membuka pembungkus `ephemeralMessage`, `viewOnceMessage`/`V2`/`V2Extension`, dan `documentWithCaptionMessage`. `ambilTeksPesan()` membaca teks serta caption gambar, video, dan dokumen.
+- `unduhKeKarantina()` menyimpan berkas ke `SENTINEL_QUARANTINE_DIR` (path relatif dihitung dari root proyek), dengan nama aman `<timestamp>_<acak>_<nama-bersih>` dan batas 32 MB. Batas ini dicek dari `fileLength` dan juga dari jumlah byte yang benar-benar diterima.
+- `msg_id` dikirim ke Core sebagai ID korelasi.
+
+**7. Deteksi link** (`9cc8ec6`)
+
+- Link tanpa skema sekarang terdeteksi, misalnya `bit.ly/…`, `s.id/…`, `wa.me/…`, `domain.xyz/login`, dan `IP/path`.
+- Semua link tanpa skema dinormalisasi menjadi `http://…`, karena `urlparse` di Core menghasilkan domain kosong untuk link tanpa skema.
+- Domain tanpa path hanya diterima kalau TLD-nya nyata. Dengan begitu `laporan.pdf`, `Pak.Budi`, `node.js`, email, angka, dan nomor versi tidak ikut terbaca.
+- Domain homograf (huruf Kirilik) dan punycode tetap tertangkap. Karakter tak terlihat (zero-width) dibuang sebelum pencocokan.
+- Maksimal 10 URL per pesan. Regex tahan ReDoS: input jahat 100 ribu karakter selesai di bawah 10 ms.
+
+### Detail perubahan Core (`main.py`)
+
+- **Kontrak status** (`1826cef`): `MALICIOUS` dari Hermes dipetakan ke `HIGH`. Status yang tidak dikenal menjadi `SUSPICIOUS` (fail-closed). `None` mempertahankan hasil scanner. `CRITICAL` hanya bisa berasal dari scanner.
+- **Threadpool** (`1826cef`): `process_threat_pipeline` dan `process_chat_reply` diubah menjadi fungsi sinkron, sehingga Starlette menjalankannya di threadpool dan event loop tidak tertahan.
+- **Karantina** (`1826cef`): folder dihitung dari direktori `main.py`, dibuat saat startup, divalidasi ulang di worker, dan berkas dihapus di `finally`. Validasi path tidak dilonggarkan.
+- **Log** (`1826cef`, `72bdc85`): semua log memuat `msg_id`, dan isi chat tidak lagi dicatat. Saat error, stack frame dicatat tanpa pesan exception, karena pesan itu bisa memuat URL atau isi chat pribadi.
+
+### Pengujian
+
+| Uji | Hasil |
+|---|---|
+| `scripts/test_gateway_routing.js`: seluruh `index.js` dijalankan dengan WhatsApp tiruan, payload diteruskan ke Core Python sungguhan | **46/46 lulus** |
+| Uji yang sama terhadap kode lama `9e46af8` (kontrol negatif) | 38/46 gagal. Delapan yang lulus adalah perilaku lama yang memang harus dipertahankan |
+| Uji yang sama terhadap `f608f1f` (sebelum perbaikan deteksi link) | 3 uji deteksi link gagal, sesuai harapan |
+| `scripts/test_status_contract.py` | 60 lulus, 1 dilewati (izin symlink di Windows) |
+| Uji mutasi: bug status dikembalikan di salinan terpisah | 9 uji status gagal, jadi ujinya benar-benar menjaga perbaikan |
+| Semua langkah job `test` di CI, dijalankan lokal di Python 3.10 dan 3.13 | semua lulus |
+| Seluruh `pytest scripts` | 114 lulus, 12 gagal. Ke-12 itu **identik** dengan baseline sebelum perubahan: uji `test_hermes_agent` dan `test_alert_delivery` yang butuh API key asli |
+
+Kesalahan di uji yang ditemukan saat review, lalu diperbaiki:
+
+- Tiruan `run_hermes_agent` di jembatan uji tidak menerima argumen `fallback_scan_json=`. Akibatnya setiap pipeline crash, dan uji dokumen SAFE **lulus palsu**, karena crash juga menghasilkan 0 alert. Sekarang crash pipeline dilaporkan dan membuat uji gagal.
+- File jembatan semula bernama `test_gateway_core_bridge.py`, sehingga pytest mencoba memuatnya dan gagal, lalu **menghentikan seluruh koleksi** `pytest scripts`. Namanya diganti menjadi `gateway_core_bridge.py`.
+
+**CI** (`.github/workflows/ci.yml`, job `test`, tanpa API key) sekarang juga menjalankan `pytest scripts/test_status_contract.py` dan `node scripts/test_gateway_routing.js`, tanpa perlu `npm install`. `deploy.yml` hanya berjalan dari `main`, jadi push ke `dev/rama` tidak men-deploy apa pun.
+
+### Belum terverifikasi
+
+Semua uji di atas memakai WhatsApp tiruan. Setelah `dev/rama` digabung dan di-deploy, yang perlu dicek:
+
+1. Kirim `bit.ly/xxx` dan `https://…` dari nomor yang **belum** tertaut ke nomor client. Alert harus masuk ke DM client.
+2. Kirim link di grup yang berisi client. Alert harus masuk ke DM, dan tidak ada apa pun yang terkirim ke grup.
+3. Restart `sentinel-wa-bot`, lalu cek `GET /api/sessions`: semua client harus `open`. Client yang berstatus `tanpa-kredensial` perlu menjalankan `/startSentinel` ulang.
+4. Coba `/stopSentinel <nomor orang lain>` dari nomor lain. Permintaan harus ditolak.
+
+### Pekerjaan berikutnya
+
+| Prioritas | Pekerjaan | Alasan |
+|---|---|---|
+| 1 | Cache hasil analisis per URL atau hash file | Satu link di grup berisi N client sekarang dianalisis N kali, sehingga kuota VirusTotal (4/menit, 500/hari) dan biaya LLM ikut berlipat |
+| 2 | Balas "aman" kalau client bertanya langsung ke bot | Aturan "SAFE = senyap" tepat untuk pemantauan pasif, tapi saat user bertanya, bot yang diam terlihat rusak |
+| 3 | Cek hash untuk `.html`, `.js`, `.bat`, `.scr`, `.msi`, `.jar` | Sekarang hanya `.apk .exe .zip .rar .7z` yang dicek hash-nya ke VirusTotal |
+| 4 | Antrean persisten untuk pekerjaan analisis | Pekerjaan yang sedang diproses hilang saat restart |
+| 5 | Uji beban | Belum ada angka kapasitas. Perkiraan saat ini: beberapa sampai belasan user aktif dengan kuota VirusTotal gratis |
