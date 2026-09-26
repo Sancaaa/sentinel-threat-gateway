@@ -491,6 +491,37 @@ test("clean APK gets a gentle reminder, not a danger alert", async h => {
   assert.doesNotMatch(result.alerts[0].message, /BAHAYA/);
 });
 
+// Fase 5: gambar diunduh supaya QR di dalamnya terbaca.
+function gambarQr(teks) {
+  const python = [process.env.SENTINEL_TEST_PYTHON,
+    path.join(ROOT, ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python")]
+    .filter(Boolean).find(p => p === "python" || fs.existsSync(p)) || "python";
+  return execFileSync(python, ["-c", [
+    "import sys,base64,cv2",
+    `img=cv2.QRCodeEncoder.create().encode(${JSON.stringify(teks)})`,
+    "img=cv2.resize(img,None,fx=8,fy=8,interpolation=cv2.INTER_NEAREST)",
+    "img=cv2.copyMakeBorder(img,40,40,40,40,cv2.BORDER_CONSTANT,value=255)",
+    "print(base64.b64encode(cv2.imencode('.jpg',img)[1].tobytes()).decode())"].join(";")],
+  { cwd: ROOT, encoding: "utf8" }).trim();
+}
+test("outsider QR image: link inside the QR reaches Core's link checks", async h => {
+  const msg = message({ content: { imageMessage: {
+    caption: "Scan untuk klaim hadiah!", fileLength: 5000,
+    __isiUji: gambarQr("https://hadiah-palsu.invalid/klaim") } } });
+  await h.emit(A, msg);
+  assert.equal(h.ingest().length, 1, "Image must be forwarded to Core");
+  const payload = h.ingest()[0].payload;
+  assert(payload.file_path, "Image must be downloaded into quarantine");
+  const result = await h.deliver(payload, "MALICIOUS");
+  assert.equal(result.agent_calls, 1);
+  assert.equal(result.alerts.length, 1);
+  assert.deepEqual(h.sends.map(s => s.jid), [pn(A)]);
+});
+test("oversized photo is ignored without an alert", async h => {
+  await h.emit(A, message({ content: { imageMessage: { fileLength: 20 * 1024 * 1024 } } }));
+  assert.equal(h.posts.length, 0);
+});
+
 test("session status requires API key and exposes missing credentials", async h => {
   assert.equal((await h.api("GET", "/api/sessions", {}, "wrong-key")).statusCode, 401);
   const result = await h.api("GET", "/api/sessions");

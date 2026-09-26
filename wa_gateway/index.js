@@ -831,8 +831,17 @@ function bukaIsiPesan(message) {
  */
 function ambilLampiran(isi) {
   if (isi.documentMessage) return { media: isi.documentMessage, jenis: "document" };
+  // Gambar diunduh supaya QR di dalamnya terbaca (modus "scan QR untuk klaim
+  // hadiah"). Foto di atas batas diabaikan tanpa laporan: foto bukan program,
+  // dan QR penipuan tidak butuh gambar belasan MB. Core tidak memanggil LLM
+  // untuk foto tanpa QR/temuan, jadi volume foto grup tidak membebani biaya.
+  if (isi.imageMessage && Number(isi.imageMessage.fileLength || 0) <= BATAS_UKURAN_GAMBAR) {
+    return { media: isi.imageMessage, jenis: "image" };
+  }
   return null;
 }
+
+const BATAS_UKURAN_GAMBAR = 10 * 1024 * 1024;
 
 /** Teks yang bisa memuat link: isi chat, atau caption gambar/video/dokumen. */
 function ambilTeksPesan(isi) {

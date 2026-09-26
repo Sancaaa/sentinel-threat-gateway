@@ -586,7 +586,19 @@ def _periksa_apk(path, konteks, hasil):
                    f"{len(apk['temuan'])} temuan")
 
 
+def _periksa_gambar(path, konteks, hasil):
+    """QR di dalam gambar -> link-nya dicek seperti link biasa (docs §5.7)."""
+    q = _impor("qr_inspector").periksa_gambar(path)
+    if q["url"]:
+        hasil["url"].extend(q["url"])
+        hasil["catatan"].append(
+            f"Gambar ini berisi QR code yang mengarah ke: {', '.join(q['url'][:3])}")
+    konteks["log"](f"    -> gambar: {len(q['qr'])} QR, {len(q['url'])} link"
+                   + (f" ({q['error']})" if q.get("error") else ""))
+
+
 PEMERIKSA: Dict[str, Callable] = {
+    "gambar": _periksa_gambar,
     "apk": _periksa_apk,
     "pdf": _periksa_pdf,
     "zip": _periksa_arsip, "rar": _periksa_arsip, "7z": _periksa_arsip,

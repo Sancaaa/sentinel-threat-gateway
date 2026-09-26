@@ -695,6 +695,17 @@ def _analisis_pesan(scan_report, log_context, t_mulai, sisa_waktu, urls_pesan, s
         _CACHE_HASIL.simpan(kunci_hasil, {"risk": risk, "alert": teks, "vt_tertunda": vt_tertunda})
         return risk, teks
 
+    # --- Foto biasa: senyap, tanpa Hermes -------------------------------------
+    #
+    # Gambar ikut diunduh supaya QR di dalamnya terbaca. Grup bisa mengirim
+    # ratusan foto per hari; memanggil LLM untuk tiap foto tanpa temuan dan
+    # tanpa link hanya membakar biaya dan antrean.
+    if (hasil_file and hasil_file["jenis"] == "gambar" and risk == "SAFE"
+            and not extracted_urls and not tingkat_file):
+        print(f"[Pipeline] {log_context} Gambar tanpa QR/link/temuan — senyap tanpa Hermes.")
+        _CACHE_HASIL.simpan(kunci_hasil, {"risk": "SAFE", "alert": "", "vt_tertunda": None})
+        return "SAFE", ""
+
     # --- Pengingat ringan: APK tanpa tanda bahaya ----------------------------
     #
     # Keputusan pemilik proyek (2026-09-26): APK dari chat yang TIDAK memiliki

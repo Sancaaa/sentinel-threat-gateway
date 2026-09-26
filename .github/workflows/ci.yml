@@ -121,6 +121,10 @@ jobs:
       - name: Uji klien ClamAV & MalwareBazaar
         run: python -m pytest scripts/test_clamav.py -q
 
+      # QR di gambar: link di dalam QR dicek; foto biasa senyap tanpa LLM.
+      - name: Uji pembaca QR di gambar
+        run: python -m pytest scripts/test_qr.py -q
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
