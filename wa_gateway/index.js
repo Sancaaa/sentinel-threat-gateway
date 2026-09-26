@@ -8,13 +8,19 @@ const qrcodeTerminal = require("qrcode-terminal");
 const NodeCache = require("node-cache");
 
 // libsignal (dipakai Baileys) memanggil `console.info("Closing session:", session)`
-// dan mencetak SELURUH objek sesi Signal — remoteIdentityKey, baseKey, rantai
-// ratchet — ke log pm2. Kunci enkripsi tidak boleh pernah ada di log. Kode
-// kita sendiri tidak memakai console.info, jadi hanya argumen string yang
-// diteruskan: judul lognya tetap terlihat, objek kuncinya dibuang.
-const _consoleInfo = console.info.bind(console);
-console.info = (...args) =>
-  _consoleInfo(...args.filter((a) => typeof a === "string"));
+// dan `console.warn("Session already closed", session)`, mencetak SELURUH objek
+// sesi Signal — remoteIdentityKey, baseKey, rantai ratchet — ke log pm2. Kunci
+// enkripsi tidak boleh pernah ada di log. Kalau pesan pertama menyebut
+// "session", hanya argumen string yang diteruskan: judulnya tetap terlihat,
+// objek kuncinya dibuang. Log kita sendiri (console.warn dipakai di banyak
+// tempat) tidak tersentuh.
+for (const level of ["info", "warn"]) {
+  const asli = console[level].bind(console);
+  console[level] = (...args) =>
+    typeof args[0] === "string" && /session/i.test(args[0])
+      ? asli(...args.filter((a) => typeof a === "string"))
+      : asli(...args);
+}
 
 let makeWASocket,
   useMultiFileAuthState,
