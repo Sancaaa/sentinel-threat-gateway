@@ -298,7 +298,8 @@ Endpoint `/webhook/chat` secara eksplisit menolak platform selain WhatsApp
                         │
                         ▼
 [ Gateway WhatsApp — wa_gateway/index.js ]
-  Gerbang 0 : hanya chat client ↔ bot (bukan grup, bukan pesan keluar)
+  Gerbang 0 : hanya percakapan yang menyangkut client tertaut
+  Gerbang 0b: belum tertaut      → kirim ajakan /startSentinel, lalu berhenti
   Gerbang 1 : pesan bot sendiri tidak pernah dianalisis ulang
   Gerbang 2 : dedup msg_id — satu pesan dianalisis sekali
                         │
@@ -328,6 +329,44 @@ Endpoint `/webhook/chat` secara eksplisit menolak platform selain WhatsApp
   CRITICAL / HIGH / SUSPICIOUS → alert dikirim ke nomor client
   SAFE                         → senyap (tidak ada pesan)
 ```
+
+### Gerbang 0: siapa yang dilayani, dan siapa yang disuruh mendaftar
+
+Ini aturan yang paling sering salah dipahami, termasuk oleh pengembangnya
+sendiri. Semua bermuara pada satu pemisahan:
+
+| Pertanyaan | Dijawab oleh | Bukan oleh |
+|---|---|---|
+| Nomor ini **tertaut**? | `wa_active_users.json` | peta LID |
+| LID `136747…` ini **nomor berapa**? | peta LID | daftar client |
+
+Dua hal ini dulu tercampur, dan campurannya berbahaya: peta LID dibangun dari
+**semua folder sesi yang ada di disk** — di mesin pengembang isinya 3255 entri,
+termasuk sesi yang sudah lama tidak dipakai. Begitu peta dijadikan penentu
+keanggotaan, syarat "client tertaut" diam-diam berubah menjadi "nomor siapa pun
+yang pernah lewat".
+
+Yang benar, dan sudah begitu di kode sekarang: peta LID hanya **menerjemahkan
+identitas**, lalu nomor hasil terjemahannya ditanyakan ke daftar client tertaut.
+Peta membuka pintu untuk membaca identitas; daftar client yang memutuskan
+pintunya dibuka.
+
+| Situasi | Yang terjadi |
+|---|---|
+| Client tertaut kirim link ke bot | Dipindai → alert ke DM client |
+| Client tertaut kirim teks biasa ke bot | Dijawab Hermes (konsultasi) |
+| **Orang asing** kirim link ke client tertaut | Dipindai → alert ke **DM client** (pengirimnya tidak pernah dibalas) |
+| Client kirim link **keluar** ke orang lain | Tidak diproses — bukan urusan bot |
+| Link di **grup** yang berisi client tertaut | Dipindai → alert ke **DM client** (grup tidak pernah dibalas) |
+| **Nomor belum tertaut** menghubungi bot | Bot membalas **ajakan `/startSentinel`**, lalu berhenti |
+
+Baris terakhir berlaku selama sistem sudah punya minimal satu client tertaut.
+Kalau belum ada sama sekali, bot diam — ini mencegahnya berjanji mendaftarkan
+nomor padahal belum ada client yang bisa menerima alert.
+
+Satu-satunya tempat bot mengirim pesan ke nomor yang **bukan** client tertaut
+adalah ajakan pairing itu, dan isinya sengaja tidak memuat hasil pemindaian apa
+pun: yang belum mendaftar tidak boleh menerima analisis.
 
 ### Lapis 2 — kenapa berkas dibongkar, bukan hanya di-hash
 
@@ -535,11 +574,26 @@ Setiap nomor client mendapat sesi Baileys-nya sendiri. Ini bukan pilihan
 desain yang bisa disederhanakan — lihat penjelasan di bawah.
 
 `wa_gateway/wa_active_users.json` menyimpan daftar nomor client yang sedang
-dipantau.
+dipantau. **Berkas ini satu-satunya penentu siapa yang dilayani** — bukan
+keberadaan folder sesi, dan bukan peta LID.
+
+Selain `creds.json`, Baileys menulis berkas `lid-mapping-*.json` ke tiap folder
+sesi. Berkas itu memetakan identitas LID (`136747530891451@lid`) ke nomor
+telepon, dan **tersebar tidak beraturan**: pemetaan milik satu client bisa
+tersimpan di folder client yang sama sekali lain — atau di folder bot utama,
+yang justru tempat paling sering ia berada karena bot utamalah yang menerima
+pesan. Karena itu pembacaannya memindai **semua** folder `auth_info_baileys*`.
 
 > ⚠️ **Jalankan satu instance saja.** Dua proses yang memegang folder auth yang
 > sama akan saling menendang (status 440) dan bisa merusak `creds.json` —
 > artinya semua client harus pairing ulang.
+
+> ⚠️ **LID tidak memuat digit nomor telepon.** Client `6281236405859` muncul di
+> protokol sebagai `136747530891451@lid`. Setiap perbandingan identitas harus
+> lewat peta LID; membandingkan `jid.includes(nomor)` untuk bentuk LID selalu
+> meleset, dan kegagalannya **senyap** — bot hanya diam, tanpa satu pun error di
+> log. Kalau chatbot tidak menjawab, periksa baris `PETA-LID` dan `DITOLAK` di
+> log sebelum menuduh pairing.
 
 ### Langkah 1 — Login bot utama (sekali seumur hidup)
 
@@ -637,6 +691,18 @@ atas nama nomor lain.
 | `/stopSentinel <nomor>` | Hapus **satu** nomor dari daftar pantau |
 | `/stopSentinel` (tanpa nomor) | Hapus **semua** nomor + `logout()` sesi bot utama |
 
+`/startSentinel` **sengaja terbuka**: siapa pun yang menghubungi bot boleh
+mendaftarkan nomornya, tanpa verifikasi. Ini keputusan sadar untuk kemudahan
+demo — tidak ada daftar tunggu dan tidak ada kode undangan. Yang perlu diketahui
+kalau sistem ini dipakai sungguhan:
+
+* Orang lain bisa memicu pembuatan sesi Baileys untuk nomor **yang bukan
+  miliknya**. Kode tautan tetap harus dimasukkan dari HP nomor itu, jadi tidak
+  ada akun yang benar-benar bisa diambil alih — tapi sesi yang menganggur tetap
+  memakan resource server.
+* Batas satu instance tetap berlaku: keamanan bergantung pada `/stopSentinel`
+  yang bisa dijalankan siapa pun, jadi jangan andalkan ini sebagai kontrol akses.
+
 ### Pemecahan masalah penautan
 
 | Gejala | Artinya | Yang harus dilakukan |
@@ -647,6 +713,7 @@ atas nama nomor lain.
 | `Status Code: 440` | Connection replaced | Ada instance kedua yang jalan. Matikan salah satu |
 | `Status Code: 515` setelah pairing | **Normal** — server minta reconnect setelah pair-success | Tidak ada. Bot reconnect otomatis dengan `devicePairingData` |
 | HP bilang "couldn't link device" | Sesi teracuni, atau login tidak selesai | Ketik `/startSentinel <nomor>` lagi untuk sesi bersih |
+| Bot **diam** walau sudah pairing, tanpa error di log | Gejala khas LID yang tidak terpetakan — identitas client tidak dikenali, jadi pesannya ditolak sebelum sempat diproses | Periksa `PETA-LID` dan baris `DITOLAK` di log. Lihat catatan LID di atas |
 
 Untuk diagnosis mendalam, naikkan level log:
 
@@ -656,6 +723,23 @@ WA_LOG_LEVEL=debug pm2 restart sentinel-wa-bot
 
 Setiap baris ber-tag `[PAIR ...]` adalah jejak terstruktur satu baris, mudah
 di-`grep`. Panduan lengkap: [`wa_gateway/TROUBLESHOOTING-pairing.md`](wa_gateway/TROUBLESHOOTING-pairing.md).
+
+### Log yang perlu dibaca saat bot tidak menjawab
+
+Gateway menulis satu baris per pesan dengan tag `[MSG ...]`. Empat tag yang
+menjawab hampir semua pertanyaan "kenapa bot diam?":
+
+| Tag | Artinya | Yang perlu diperiksa |
+|---|---|---|
+| `PETA-LID` | Peta LID berhasil dibangun saat startup | `jumlah=` masuk akal? Kalau 0, tidak ada identitas yang bisa diterjemahkan |
+| `DITOLAK` | Pesan ditolak Gerbang 0 — **ini yang biasanya berisi jawabannya** | Kolom `sebab:` menyebut alasannya persis |
+| `SURUH-PAIRING` | Ajakan `/startSentinel` dikirim ke nomor belum tertaut | Wajar. Kalau muncul untuk client yang sudah tertaut, daftar client-nya bermasalah |
+| `LOLOS` | Pesan lolos Gerbang 0 dan mulai diproses | Kalau `LOLOS` muncul tapi tidak ada balasan, masalahnya ada di Core, bukan di gateway |
+
+Baris `💬 Konsultasi dari ... -> dibalas ke <nomor>` adalah penanda bahwa jalur
+balasan benar-benar tersambung. Kalau pesan sudah `LOLOS` tetapi baris ini tidak
+pernah muncul, penyebabnya hampir selalu `chatTarget` bernilai `null` — artinya
+nomor client tidak berhasil ditentukan dari identitas LID.
 
 ### Endpoint internal gateway
 
@@ -786,8 +870,7 @@ sentinel-threat-gateway/
 │   └── deploy.yml                   # Deploy ke VPS, hanya setelah CI lulus
 ├── docs/
 │   ├── VIRUSTOTAL_SAFEBROWSING_API_DOSSIER.md  # Spesifikasi VirusTotal v3 & Safe Browsing v4
-│   ├── HERMES_PROMPT_ENGINEERING.md            # System prompt & format JSON Hermes
-│   └── RENCANA_PENINGKATAN.md                  # Roadmap, difokuskan ke korban non-teknis
+│   └── HERMES_PROMPT_ENGINEERING.md            # System prompt & format JSON Hermes
 ├── mock_server/
 │   ├── dummy_payloads.json          # Dataset 4 skenario ancaman
 │   ├── mock_server.py               # HTTP mock server lokal (port 8080)
@@ -853,11 +936,21 @@ daripada diam-diam terbuka.
 `SENTINEL_QUARANTINE_DIR` (dibandingkan lewat `os.path.realpath`, jadi symlink
 tidak bisa dipakai untuk lolos).
 
-**Privasi chat.** Bot hanya memproses percakapan antara client tertaut dan bot
-itu sendiri. Grup, pesan keluar, dan chat pribadi client dengan orang lain
-ditolak di Gerbang 0 sebelum menyentuh LLM. Baris log untuk pesan yang dilewati
-sengaja **tidak memuat isi pesan** — log yang memuat percakapan pribadi hanya
-memindahkan kebocoran dari LLM ke berkas log.
+**Privasi chat.** Bot hanya memproses percakapan yang menyangkut client tertaut:
+chat client dengan bot, dan pesan yang **masuk ke** client tertaut dari siapa
+pun. Pesan yang client kirim **keluar** ke orang lain tidak diproses — itu bukan
+urusan bot. Grup dibaca untuk deteksi, tetapi tidak pernah dibalas.
+
+Baris log untuk pesan yang dilewati sengaja **tidak memuat isi pesan** — log yang
+memuat percakapan pribadi hanya memindahkan kebocoran dari LLM ke berkas log.
+Yang dicatat adalah identitas (dari/ke) dan alasan penolakan, bukan teksnya.
+
+**Kelemahan yang diketahui: `/startSentinel` terbuka.** Tidak ada autentikasi
+siapa pun yang boleh mendaftarkan nomor. Kode tautan tetap harus dimasukkan dari
+HP nomor bersangkutan, jadi tidak ada akun yang bisa diambil alih — tetapi siapa
+pun yang tahu nomor bot dapat memicu pembuatan sesi, dan siapa pun dapat
+menjalankan `/stopSentinel` untuk mematikan pemantauan. Untuk pemakaian
+sungguhan, ini yang pertama perlu ditutup.
 
 **Anti-loop.** Tiga gerbang berlapis di gateway (pesan bot sendiri, dedup
 `msg_id`, batas chat dengan bot) ditambah pemutus anti-pantulan di Core
@@ -887,7 +980,6 @@ WhatsApp selalu berupa teks umum, sementara detail aslinya hanya masuk log serve
 | [`wa_gateway/PLAN-client-linking.md`](wa_gateway/PLAN-client-linking.md) | Rancangan alur penautan client |
 | [`docs/VIRUSTOTAL_SAFEBROWSING_API_DOSSIER.md`](docs/VIRUSTOTAL_SAFEBROWSING_API_DOSSIER.md) | Spesifikasi API & kuota |
 | [`docs/HERMES_PROMPT_ENGINEERING.md`](docs/HERMES_PROMPT_ENGINEERING.md) | Prompt engineering & format keluaran |
-| [`docs/RENCANA_PENINGKATAN.md`](docs/RENCANA_PENINGKATAN.md) | Roadmap, difokuskan ke korban non-teknis |
 
 ---
 

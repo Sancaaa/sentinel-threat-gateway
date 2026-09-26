@@ -24,6 +24,32 @@ name: Deploy Sentinel ke VPS
 on:
   push:
     branches: [main]
+    # Perubahan dokumentasi tidak perlu mendeploy apa pun.
+    #
+    # ⚠️  `paths-ignore` HANYA ada di sini, TIDAK di ci.yml — dan itu disengaja.
+    #
+    # Kalau CI ikut di-skip sedangkan deploy tetap jalan, gerbang "Tunggu CI
+    # lulus" kehilangan pemeriksaannya: `wait-on-check-action` menunggu check
+    # yang tidak akan pernah muncul. Yang lebih berbahaya, itu juga berarti
+    # commit kode bisa lolos ke server tanpa satu pun test dijalankan.
+    #
+    # Jadi pembagiannya: CI selalu jalan untuk semua push (murah, dan hasilnya
+    # berguna sebagai riwayat), sedangkan deploy hanya jalan kalau ada berkas
+    # yang memang perlu mendarat di server.
+    #
+    # Catatan: ini TIDAK melewati pipeline — ia mencegah workflow ini terpicu.
+    # `git commit -m "... [skip ci]"` bukan alternatifnya: itu membuat CI tidak
+    # jalan sementara job "Tunggu CI lulus" di bawah tetap menunggu, lalu gagal
+    # setelah timeout. Hasilnya CI merah untuk perubahan yang sepenuhnya benar.
+    #
+    # Aman kalau satu commit memuat kode DAN dokumentasi: `paths-ignore` hanya
+    # mencocokkan commit yang SEMUA berkasnya cocok, jadi commit campuran tetap
+    # terpicu.
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".gitignore"
   workflow_dispatch:
 
 concurrency:
