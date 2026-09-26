@@ -80,6 +80,102 @@ loadActiveUsers();
  */
 let petaLid = new Map(); // lid -> nomor telepon
 
+/**
+ * Terjemahkan NOMOR TELEPON apa pun ke LID-nya, memakai pemetaan yang sudah
+ * ditulis Baileys sendiri ke disk.
+ *
+ * ==================== KENAPA INI HARUS ADA ====================
+ *
+ * Ini bug yang memakan waktu paling lama untuk ditemukan di seluruh berkas ini,
+ * dan bentuknya paling menipu: **penerjemahan LID berjalan satu arah**.
+ *
+ * Peta di atas dibangun dari `creds.json`, jadi ia hanya bisa menjawab
+ * "LID X ini nomor siapa?" untuk client yang PUNYA FOLDER SESI — dalam praktik
+ * hanya client yang tertaut dari mesin ini. Untuk arah sebaliknya pertanyaannya
+ * berbeda dan tidak terjawab: "nomor `6285253628320` ini LID-nya berapa?"
+ *
+ * Bedanya menentukan, dan inilah kejadian nyatanya. Saat chatDenganBot
+ * diperiksa, `sender_id` datang sebagai `137932975431824@lid` — LID milik
+ * client 8320 — sementara yang dibandingkan adalah `me.id` bot yang berbentuk
+ * NOMOR, `6287764286090`. Keduanya tidak akan pernah sama:
+ *
+ *   angkaBot  = 6287764286090            (dari creds.me.id)
+ *   sender_id = 137932975431824          (LID, tidak memuat nomor apa pun)
+ *
+ * Akibatnya self-chat client 8320 dibaca sebagai "pesan keluar ke nomor lain"
+ * dan ditolak. Bagi pemakainya ini terlihat persis seperti "chatbot tidak
+ * menjawab" — dan memang tidak, selamanya.
+ *
+ * Pemetaannya SUDAH ADA dan ditulis Baileys sendiri, satu berkas per nomor:
+ *
+ *   lid-mapping-6285253628320.json            -> "137932975431824"
+ *   lid-mapping-137932975431824_reverse.json  -> "6285253628320"
+ *
+ * Berkas-berkas itu tidak pernah dibaca kode mana pun sebelum ini. Tidak perlu
+ * API tambahan, tidak perlu bertanya ke WhatsApp — cukup dibaca.
+ *
+ * ⚠️  PEMBATASAN YANG PERLU DIKETAHUI: berkas ini hanya ada untuk kontak yang
+ * sudah pernah dilihat sesi ini. Kalau `lid-mapping-<nomor>.json` tidak ada,
+ * fungsinya mengembalikan null dan pemanggil harus memutuskan sendiri — JANGAN
+ * diam-diam menganggapnya cocok.
+ */
+function lidDariNomor(nomor) {
+  const angka = String(nomor || "").replace(/\D/g, "");
+  if (!angka) return null;
+  try {
+    return JSON.parse(
+      fs.readFileSync(path.join(__dirname, "auth_info_baileys", `lid-mapping-${angka}.json`), "utf8"),
+    ) || null;
+  } catch {
+    return null; // belum pernah terlihat sesi ini — bukan kesalahan
+  }
+}
+
+/**
+ * Benarkah pesan ini ditujukan ke NOMOR BOT SENDIRI (chat "Message yourself")?
+ *
+ * Dinamai sebagai fungsi, bukan diserak ke dalam satu ekspresi di Gerbang 0,
+ * karena di sinilah bug LID satu arah itu terjadi — dan supaya jalur ini bisa
+ * diuji langsung tanpa harus menyalin potongan kode.
+ *
+ * ⚠️  KENAPA `sessionKey` TIDAK DIPAKAI DI SINI, walau kelihatannya masuk akal.
+ *
+ * Pada sesi client, `sessionKey` memang bernilai nomor client itu sendiri —
+ * jadi "sender_id == sessionKey" tampak seperti tes yang benar. Ia SALAH, dan
+ * pernah terbukti salah:
+ *
+ *   1. Pada bot utama `sessionKey` berisi literal "gateway", bukan nomor.
+ *   2. `sender_id` adalah JID GRUP (`...@g.us`) untuk pesan grup, sehingga
+ *      pemeriksaan pertama di bawah selalu gagal untuk grup.
+ *   3. Yang paling berbahaya: `sender_id` adalah **remoteJid** — identitas
+ *      LAWAN BICARA, bukan pengirim. Untuk pesan masuk dari orang lain, tes itu
+ *      membandingkan nomor ORANG LAIN dengan `sessionKey`, jadi apa pun yang
+ *      kebetulan cocok akan lolos sebagai self-chat.
+ *
+ * Kenapa bahayanya bukan sekadar salah klasifikasi: cabang konsultasi memakai
+ * `!isFromMe` sebagai pemutus loop. Apa pun yang lolos ke sana sebagai
+ * self-chat akan ikut diproses, dan balasan bot SELALU berstatus `isFromMe` —
+ * jadi setiap balasan melahirkan balasan berikutnya tanpa henti (lihat
+ * penjelasan panjang di Gerbang 1).
+ *
+ * Yang dipakai di sini hanya identitas yang benar-benar milik sesi ini:
+ * nomornya sendiri (`me.id`), dan LID-nya sendiri (`me.lid`, ditambah terjemahan
+ * dari `me.id`). Nomor LAIN tidak pernah ikut lolos.
+ */
+function pesanKeBotSendiri(sock, sender_id) {
+  const angkaPengirim = String(sender_id || "").split(":")[0].split("@")[0];
+  if (!angkaPengirim) return false;
+
+  const kred = sock?.authState?.creds;
+  const nomorSesi = (sock?.user?.id || "").split(":")[0].split("@")[0];
+  const lidDariCreds = (kred?.me?.lid || "").split(":")[0].split("@")[0];
+  const lidDariNomor = nomorSesi ? lidDariNomor(nomorSesi) : null;
+
+  return [nomorSesi, lidDariCreds, lidDariNomor]
+    .filter(Boolean)
+    .some((idSesi) => idSesi === angkaPengirim);
+}
+
 function muatPetaLid() {
   const baru = new Map();
   const angkaAktif = new Set(activeUsers.map((u) => String(u).replace(/\D/g, "")));
@@ -98,11 +194,25 @@ function muatPetaLid() {
         fs.readFileSync(path.join(__dirname, nama, "creds.json"), "utf8"),
       );
       const nomor = (creds?.me?.id || "").split(":")[0].split("@")[0];
-      const lid = (creds?.me?.lid || "").split(":")[0].split("@")[0];
-      if (!nomor || !lid) continue;
+      if (!nomor) continue;
       // Hanya client yang benar-benar tertaut — lihat peringatan di atas.
       if (!angkaAktif.has(nomor)) continue;
-      baru.set(lid, nomor);
+
+      // LID diambil dari dua sumber, dan yang kedua lebih luas jangkauannya:
+      //
+      //   1. `creds.me.lid` — LID sesi ini sendiri. Hanya ada kalau sesi sudah
+      //      selesai mendaftar.
+      //   2. `lid-mapping-<nomor>.json` — tulisan Baileys sendiri, dan ADA
+      //      walaupun sesi client belum pernah didaftarkan ulang.
+      //
+      // Sumber pertama saja tidak cukup: client yang `creds.me.lid`-nya kosong
+      // akan tetap ditolak sebagai orang asing, padahal pemetaannya sudah
+      // tersedia di disk. Dua-duanya diisi, tidak ada yang menimpa yang lain.
+      const lidCreds = (creds?.me?.lid || "").split(":")[0].split("@")[0];
+      if (lidCreds) baru.set(lidCreds, nomor);
+
+      const lidBerkas = lidDariNomor(nomor);
+      if (lidBerkas) baru.set(String(lidBerkas), nomor);
     } catch {
       // Sesi tanpa creds.json yang bisa dibaca bukan alasan untuk berhenti;
       // sesi lain tetap dipetakan.
@@ -1339,8 +1449,18 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
     // Disamakan lewat ANGKA, bukan string JID: logger/Baileys bisa memakai
     // bentuk yang berbeda (`@lid` vs `@s.whatsapp.net`) untuk orang yang sama,
     // dan perbandingan string mentah akan menolak chat yang sah.
-    const angkaBot = (sock.user.id || "").split(":")[0].split("@")[0];
-    const chatDenganBot = (sender_id || "").split(":")[0].split("@")[0] === angkaBot;
+    //
+    // 🔴 MEMBANDINGKAN NOMOR SAJA TIDAK CUKUP, dan ini penyebab sebenarnya dari
+    // "chatbot tidak menjawab" pada session client:
+    //
+    //   angkaBot  = 6287764286090        <- dari creds.me.id, berbentuk NOMOR
+    //   sender_id = 137932975431824      <- LID, TIDAK memuat satu pun digit
+    //                                       nomor telepon di dalamnya
+    //
+    // Keduanya tidak akan pernah sama, jadi self-chat client selalu ditolak.
+    // `pesanKeBotSendiri()` juga memeriksa LID sesi ini dan terjemahan
+    // nomornya — lihat penjelasan lengkap di fungsinya.
+    const chatDenganBot = pesanKeBotSendiri(sock, sender_id);
 
     // Chat pribadi: hanya jika LAWAN BICARA-nya adalah pemilik nomor yang
     // tertaut. "Benefactor" = nomor yang menautkan perangkat ini.
@@ -1755,9 +1875,31 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
             `[${sessionKey}] ⏭️  Pesan keluar (isFromMe) dilewati — bukan konsultasi masuk.`,
           );
         } else if (diGrup) {
+          // ⚠️  TIDAK boleh memakai `senderName` di sini. Variabel itu
+          // dideklarasikan dengan `let` DI DALAM cabang "ada url/file" di atas,
+          // jadi di cabang ini ia tidak ada sama sekali — dan karena `let`
+          // adalah deklarasi blok, memakainya melempar ReferenceError, bukan
+          // `undefined`.
+          //
+          // Ini pernah jadi crash nyata: setiap pesan TEKS di grup (tanpa
+          // link/file) mematikan handler `messages.upsert` untuk sesi itu,
+          // sehingga pesan-pesan berikutnya tidak diproses sama sekali sampai
+          // bot di-restart. Yang membuatnya berbahaya: penyebabnya pesan grup
+          // biasa, jadi crash-nya tampak seperti "bot kadang mati sendiri".
+          //
+          // Yang dipakai di sini hanya hal yang PASTI ada: JID grup dan
+          // pengirimnya. Nama grup butuh panggilan jaringan, dan itu tidak
+          // sebanding nilainya untuk sebuah baris log.
           console.log(
-            `[${sessionKey}] 🔇 Pesan grup dari ${senderName} dilewati untuk ` +
-              `konsultasi — bot tidak pernah membalas ke grup.`,
+            `[${sessionKey}] 🔇 Pesan teks di grup ${sender_id} dari ` +
+              `${
+                msg.key?.participant
+                  ? ringkasJid(msg.key.participant, {
+                      ...identitasSesi(sock),
+                      activeUsers,
+                    })
+                  : "pengirim tidak diketahui"
+              } dilewati untuk konsultasi — bot tidak pernah membalas ke grup.`,
           );
         } else if (!chatTarget) {
           console.warn(
