@@ -23,6 +23,8 @@ const CORE_API_KEY =
   process.env.SENTINEL_WEBHOOK_API_KEY || "SuperSecretKey123";
 const ACTIVE_USERS_FILE = path.join(__dirname, "wa_active_users.json");
 
+const ts = () => new Date().toISOString().slice(11, 23); // HH:MM:SS.mmm
+
 let activeUsers = [];
 function loadActiveUsers() {
   if (fs.existsSync(ACTIVE_USERS_FILE)) {
@@ -36,6 +38,86 @@ function saveActiveUsers(users) {
   muatPetaLid(); // daftar client berubah -> pemetaan LID ikut berubah
 }
 loadActiveUsers();
+
+/**
+ * Peta LID -> nomor telepon, untuk SEMUA client tertaut yang punya sesi.
+ *
+ * ==================== KENAPA INI HARUS ADA ====================
+ *
+ * Bug nyata, dan akibatnya langsung dirasakan korban:
+ *
+ * WhatsApp memigrasi sebagian akun ke LID — pengenal yang **tidak memuat
+ * nomor telepon sama sekali**. Nomor client `6281236405859` bisa muncul di
+ * protokol sebagai `136747530891451@lid`, dan tidak ada satu pun digit nomor
+ * telepon di dalam angka itu.
+ *
+ * `cocokNomorClient` mencocokkan NOMOR TELEPON terhadap `activeUsers`:
+ *
+ *     const angkaU = String(u).replace(/\D/g, "");   // "6281236405859"
+ *     angkaLawan === angkaU || jidLawan.includes(angkaU)
+ *
+ * Untuk lawan berbentuk LID, keduanya gagal. Tidak ada `6281236405859` di
+ * dalam `136747530891451`. Akibatnya **client tertaut ditolak sebagai orang
+ * asing**, dan chatnya tidak pernah dibalas — persis yang terlihat di log:
+ *
+ *     ⏭️ Dilewati — lawan bicara bukan nomor client tertaut (lawan: 136747530891451)
+ *
+ * Angka itu adalah CLIENT SENDIRI, tapi sistem membacanya sebagai penyusup.
+ *
+ * Pemetaannya sudah tersedia sejak awal dan tidak pernah dipakai:
+ * `creds.json` tiap sesi menyimpan `me.id` (nomor telepon) DAN `me.lid`:
+ *
+ *     me.id  = 6281236405859:45@s.whatsapp.net
+ *     me.lid = 136747530891451:45@lid          <- pemetaan ini
+ *
+ * Jadi LID-nya dibaca dari sesi yang sudah ada, tanpa perlu API tambahan dan
+ * tanpa perlu bertanya ke WhatsApp.
+ *
+ * ⚠️  YANG TIDAK DILAKUKAN DI SINI: peta ini HANYA berisi client yang nomornya
+ * sudah ada di `activeUsers`. Sesi yang tertinggal dari nomor yang sudah
+ * dihentikan TIDAK ikut dimasukkan — kalau ikut, `/stopSentinel` bisa dibatalkan
+ * diam-diam oleh sesi lama yang masih ada di disk.
+ */
+let petaLid = new Map(); // lid -> nomor telepon
+
+function muatPetaLid() {
+  const baru = new Map();
+  const angkaAktif = new Set(activeUsers.map((u) => String(u).replace(/\D/g, "")));
+
+  let isi;
+  try {
+    isi = fs.readdirSync(__dirname);
+  } catch {
+    return; // direktori tidak terbaca — peta kosong, perilaku lama dipertahankan
+  }
+
+  for (const nama of isi) {
+    if (nama !== "auth_info_baileys" && !nama.startsWith("auth_info_baileys_")) continue;
+    try {
+      const creds = JSON.parse(
+        fs.readFileSync(path.join(__dirname, nama, "creds.json"), "utf8"),
+      );
+      const nomor = (creds?.me?.id || "").split(":")[0].split("@")[0];
+      const lid = (creds?.me?.lid || "").split(":")[0].split("@")[0];
+      if (!nomor || !lid) continue;
+      // Hanya client yang benar-benar tertaut — lihat peringatan di atas.
+      if (!angkaAktif.has(nomor)) continue;
+      baru.set(lid, nomor);
+    } catch {
+      // Sesi tanpa creds.json yang bisa dibaca bukan alasan untuk berhenti;
+      // sesi lain tetap dipetakan.
+    }
+  }
+
+  petaLid = baru;
+  if (baru.size) {
+    logMsg("PETA-LID", {
+      jumlah: baru.size,
+      isi: [...baru.entries()].map(([l, n]) => `${l}->${n}`).join(","),
+    });
+  }
+}
+
 muatPetaLid();
 
 const sessions = {}; // Map sessionKey -> { sock, contactsMap, messageRetryCache }
@@ -97,7 +179,6 @@ function getStatusCode(err) {
 // diagnostik handshake dari Baileys dibuang oleh pino dan log jadi buta.
 const WA_LOG_LEVEL = process.env.WA_LOG_LEVEL || "info";
 
-const ts = () => new Date().toISOString().slice(11, 23); // HH:MM:SS.mmm
 
 /** Log terstruktur untuk alur pairing/QR — satu baris, mudah di-grep. */
 function logPair(event, fields = {}) {
@@ -177,85 +258,6 @@ function identitasSesi(sock) {
     nomorBot: (sock?.user?.id || "").split(":")[0].split("@")[0] || null,
     lidBot: (sock?.authState?.creds?.me?.lid || "").split(":")[0].split("@")[0] || null,
   };
-}
-
-/**
- * Peta LID -> nomor telepon, untuk SEMUA client tertaut yang punya sesi.
- *
- * ==================== KENAPA INI HARUS ADA ====================
- *
- * Bug nyata, dan akibatnya langsung dirasakan korban:
- *
- * WhatsApp memigrasi sebagian akun ke LID — pengenal yang **tidak memuat
- * nomor telepon sama sekali**. Nomor client `6281236405859` bisa muncul di
- * protokol sebagai `136747530891451@lid`, dan tidak ada satu pun digit nomor
- * telepon di dalam angka itu.
- *
- * `cocokNomorClient` mencocokkan NOMOR TELEPON terhadap `activeUsers`:
- *
- *     const angkaU = String(u).replace(/\D/g, "");   // "6281236405859"
- *     angkaLawan === angkaU || jidLawan.includes(angkaU)
- *
- * Untuk lawan berbentuk LID, keduanya gagal. Tidak ada `6281236405859` di
- * dalam `136747530891451`. Akibatnya **client tertaut ditolak sebagai orang
- * asing**, dan chatnya tidak pernah dibalas — persis yang terlihat di log:
- *
- *     ⏭️ Dilewati — lawan bicara bukan nomor client tertaut (lawan: 136747530891451)
- *
- * Angka itu adalah CLIENT SENDIRI, tapi sistem membacanya sebagai penyusup.
- *
- * Pemetaannya sudah tersedia sejak awal dan tidak pernah dipakai:
- * `creds.json` tiap sesi menyimpan `me.id` (nomor telepon) DAN `me.lid`:
- *
- *     me.id  = 6281236405859:45@s.whatsapp.net
- *     me.lid = 136747530891451:45@lid          <- pemetaan ini
- *
- * Jadi LID-nya dibaca dari sesi yang sudah ada, tanpa perlu API tambahan dan
- * tanpa perlu bertanya ke WhatsApp.
- *
- * ⚠️  YANG TIDAK DILAKUKAN DI SINI: peta ini HANYA berisi client yang nomornya
- * sudah ada di `activeUsers`. Sesi yang tertinggal dari nomor yang sudah
- * dihentikan TIDAK ikut dimasukkan — kalau ikut, `/stopSentinel` bisa dibatalkan
- * diam-diam oleh sesi lama yang masih ada di disk.
- */
-let petaLid = new Map(); // lid -> nomor telepon
-
-function muatPetaLid() {
-  const baru = new Map();
-  const angkaAktif = new Set(activeUsers.map((u) => String(u).replace(/\D/g, "")));
-
-  let isi;
-  try {
-    isi = fs.readdirSync(__dirname);
-  } catch {
-    return; // direktori tidak terbaca — peta kosong, perilaku lama dipertahankan
-  }
-
-  for (const nama of isi) {
-    if (nama !== "auth_info_baileys" && !nama.startsWith("auth_info_baileys_")) continue;
-    try {
-      const creds = JSON.parse(
-        fs.readFileSync(path.join(__dirname, nama, "creds.json"), "utf8"),
-      );
-      const nomor = (creds?.me?.id || "").split(":")[0].split("@")[0];
-      const lid = (creds?.me?.lid || "").split(":")[0].split("@")[0];
-      if (!nomor || !lid) continue;
-      // Hanya client yang benar-benar tertaut — lihat peringatan di atas.
-      if (!angkaAktif.has(nomor)) continue;
-      baru.set(lid, nomor);
-    } catch {
-      // Sesi tanpa creds.json yang bisa dibaca bukan alasan untuk berhenti;
-      // sesi lain tetap dipetakan.
-    }
-  }
-
-  petaLid = baru;
-  if (baru.size) {
-    logMsg("PETA-LID", {
-      jumlah: baru.size,
-      isi: [...baru.entries()].map(([l, n]) => `${l}->${n}`).join(","),
-    });
-  }
 }
 
 /**
