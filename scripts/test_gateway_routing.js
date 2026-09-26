@@ -52,7 +52,7 @@ class Events {
   async emit(name, data) { for (const fn of [...this.listeners(name)]) await fn(data); }
 }
 
-async function harness({ users = [A, B], restoreOnly = false, missingCreds = [], quarantine } = {}) {
+async function harness({ users = [A, B], restoreOnly = false, missingCreds = [], quarantine, env: envTambahan } = {}) {
   const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "sentinel-gateway-test-"));
   const gatewayDir = path.join(fixtureRoot, "wa_gateway");
   fs.mkdirSync(gatewayDir);
@@ -64,9 +64,12 @@ async function harness({ users = [A, B], restoreOnly = false, missingCreds = [],
     return resolved;
   };
   const sandboxFs = {};
-  for (const method of ["existsSync", "readdirSync", "readFileSync", "writeFileSync", "mkdirSync", "rmSync"]) {
+  for (const method of ["existsSync", "readdirSync", "readFileSync", "writeFileSync", "mkdirSync", "rmSync", "openSync"]) {
     sandboxFs[method] = (file, ...rest) => fs[method](within(file), ...rest);
   }
+  // Deskriptor hanya bisa didapat lewat openSync yang sudah dicek `within`.
+  sandboxFs.writeSync = (fd, ...rest) => fs.writeSync(fd, ...rest);
+  sandboxFs.closeSync = fd => fs.closeSync(fd);
   sandboxFs.rm = (file, options, callback) => {
     const checked = within(file);
     try { fs.rmSync(checked, options); callback(null); } catch (error) { callback(error); }
@@ -122,6 +125,20 @@ async function harness({ users = [A, B], restoreOnly = false, missingCreds = [],
     // `__isiUji` (base64) memungkinkan uji mengirim isi file tertentu, mis.
     // APK sintetis dari scripts/fixture_apk.py. Default: teks tidak berbahaya.
     downloadContentFromMessage: async function* (media) {
+      // `__ukuranUji`: alirkan N byte nyata dalam potongan 1 MB (menguji batas
+      // unduh terhadap ISI yang diterima, bukan fileLength yang bisa dipalsukan).
+      // `__berkasUji`: isi dari berkas nyata (mis. APK sintetis 44 MB), dialirkan per 1 MB.
+      if (media && media.__berkasUji) {
+        const isi = fs.readFileSync(media.__berkasUji);
+        for (let i = 0; i < isi.length; i += 1024 * 1024) yield isi.subarray(i, i + 1024 * 1024);
+        return;
+      }
+      if (media && media.__ukuranUji) {
+        for (let sisa = media.__ukuranUji; sisa > 0; sisa -= 1024 * 1024) {
+          yield Buffer.alloc(Math.min(sisa, 1024 * 1024), 0x41);
+        }
+        return;
+      }
       yield media && media.__isiUji ? Buffer.from(media.__isiUji, "base64")
         : Buffer.from("Harmless offline fixture");
     },
@@ -142,7 +159,7 @@ async function harness({ users = [A, B], restoreOnly = false, missingCreds = [],
     dotenv: { config: () => ({ parsed: {} }) },
     "qrcode-terminal": { generate() {} }, "node-cache": NodeCache,
   };
-  const env = { SENTINEL_WEBHOOK_API_KEY: "offline-test-key" };
+  const env = { SENTINEL_WEBHOOK_API_KEY: "offline-test-key", ...(envTambahan || {}) };
   if (quarantine) env.SENTINEL_QUARANTINE_DIR = quarantine;
   const context = vm.createContext({
     require(name) { assert(Object.hasOwn(modules, name), `Unmocked require: ${name}`); return modules[name]; },
@@ -442,13 +459,13 @@ test("failed document submission removes temporary file", async h => {
 // diunduh DAN tidak dilaporkan — APK 40 MB hilang tanpa alert.
 test("oversized attachment is reported to Core instead of silently dropped", async h => {
   const msg = message({ content: { documentMessage: {
-    fileName: "Undangan.apk", fileLength: 40 * 1024 * 1024 } } });
+    fileName: "Undangan.apk", fileLength: 200 * 1024 * 1024 } } });
   await h.emit(A, msg);
   assert.equal(h.ingest().length, 1, "Oversized attachment must still reach Core");
   const payload = h.ingest()[0].payload;
   assert.equal(payload.file_path, null);
   assert.equal(payload.lampiran_dilewati.nama, "Undangan.apk");
-  assert.equal(payload.lampiran_dilewati.ukuran_byte, 40 * 1024 * 1024);
+  assert.equal(payload.lampiran_dilewati.ukuran_byte, 200 * 1024 * 1024);
   assert.match(payload.lampiran_dilewati.alasan, /batas/);
   const result = await h.deliver(payload, "SAFE");
   assert.equal(result.alerts.length, 1, "Unscanned APK must produce an alert even if Hermes says SAFE");
@@ -521,6 +538,52 @@ test("oversized photo is ignored without an alert", async h => {
   await h.emit(A, message({ content: { imageMessage: { fileLength: 20 * 1024 * 1024 } } }));
   assert.equal(h.posts.length, 0);
 });
+
+// Kasus nyata 2026-09-26: APK 44 MB tidak pernah dibongkar karena batas 32 MB.
+test("44 MB APK document is downloaded and forwarded, not skipped", async h => {
+  await h.emit(A, message({ content: { documentMessage: {
+    fileName: "app-arm64-v8a-release.apk", fileLength: 44 * 1024 * 1024, __ukuranUji: 44 * 1024 * 1024 } } }));
+  const payload = h.ingest()[0].payload;
+  assert.equal(payload.lampiran_dilewati, null, "44 MB must not be skipped");
+  assert(payload.file_path && fs.statSync(payload.file_path).size === 44 * 1024 * 1024,
+    "the full file must reach quarantine");
+});
+test("REAL CASE: 44 MB OTP-stealer APK is unpacked and alerted, not 'unchecked'", async h => {
+  const python = [process.env.SENTINEL_TEST_PYTHON,
+    path.join(ROOT, ".venv", process.platform === "win32" ? "Scripts/python.exe" : "bin/python")]
+    .filter(Boolean).find(p => p === "python" || fs.existsSync(p)) || "python";
+  const apk = path.join(h.fixtureRoot, "sumber-44mb.apk");
+  execFileSync(python, ["-c", "import sys; sys.path.insert(0,'scripts'); " +
+    "from test_file_besar import apk_besar; open(sys.argv[1],'wb').write(apk_besar(44))", apk], { cwd: ROOT });
+  await h.emit(A, message({ content: { documentMessage: {
+    fileName: "app-arm64-v8a-release.apk", fileLength: fs.statSync(apk).size, __berkasUji: apk } } }));
+  const payload = h.ingest()[0].payload;
+  assert.equal(payload.lampiran_dilewati, null);
+  const result = await h.deliver(payload, "SAFE");
+  assert.equal(result.alerts.length, 1);
+  const alert = result.alerts[0].message;
+  assert.match(alert, /BAHAYA/);
+  assert.match(alert, /PENCURI OTP/);
+  assert.doesNotMatch(alert, /tidak bisa dipindai|belum diperiksa/i);
+  assert.equal(result.agent_calls, 0, "CRITICAL evidence must not wait for Hermes");
+});
+
+test("document above the download limit is still reported, not dropped", async h => {
+  await h.emit(A, message({ content: { documentMessage: {
+    fileName: "Besar.apk", fileLength: 200 * 1024 * 1024 } } }));
+  const payload = h.ingest()[0].payload;
+  assert.equal(payload.file_path, null);
+  assert.match(payload.lampiran_dilewati.alasan, /150 MB/);
+});
+test("lying fileLength: stream over the limit is cut and the partial file removed", async h => {
+  await h.emit(A, message({ content: { documentMessage: {
+    fileName: "kecil.apk", fileLength: 1000, __ukuranUji: 3 * 1024 * 1024 } } }));
+  const payload = h.ingest()[0].payload;
+  assert.equal(payload.file_path, null);
+  assert.match(payload.lampiran_dilewati.alasan, /batas/);
+  const q = path.join(h.fixtureRoot, "quarantine");
+  assert.deepEqual(fs.existsSync(q) ? fs.readdirSync(q) : [], [], "no partial file may remain");
+}, { env: { SENTINEL_BATAS_UNDUH_MB: "1" } });
 
 test("session status requires API key and exposes missing credentials", async h => {
   assert.equal((await h.api("GET", "/api/sessions", {}, "wrong-key")).statusCode, 401);

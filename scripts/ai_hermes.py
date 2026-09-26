@@ -697,6 +697,47 @@ def _parse_agent_status(text: str) -> tuple:
     return None, ""
 
 
+_BARIS_STATUS = re.compile(r"^\s*[*_`]*\s*STATUS\s*[*_`]*\s*:", re.I)
+_BARIS_PEMISAH = re.compile(r"^\s*([-*_=])\1{2,}\s*$")
+
+
+def _awal_judul(baris: str) -> bool:
+    """Baris judul laporan: diawali emoji (🔍 🚨 ⚠️ ✅ ℹ️ ...), boleh dibungkus * atau _."""
+    b = baris.strip().lstrip("*_ ")
+    if not b:
+        return False
+    c = ord(b[0])
+    # Emoji & simbol (≥ U+2600) dan ℹ (U+2139). Bullet • (U+2022) sengaja TIDAK
+    # termasuk: daftar di dalam paragraf "berpikir" bukan awal laporan.
+    return c >= 0x2600 or c == 0x2139
+
+
+def _bersihkan_teks_alert(teks: str) -> str:
+    """
+    Buang bagian jawaban agent yang bukan untuk user, SEBELUM dikirim.
+
+    Kasus nyata 2026-09-26: user menerima paragraf "berpikir" berbahasa Inggris
+    ("The OSINT confirms... Let me write my conclusion.") di atas laporan, dan
+    baris `STATUS: SUSPICIOUS — ...` di bawahnya. Keduanya catatan kerja agent:
+    membingungkan korban dan membeberkan cara kerja sistem.
+
+      - Baris `STATUS:` dibuang (sudah dibaca _parse_agent_status dari teks
+        MENTAH sebelum pembersihan — penentuan risiko tidak terpengaruh).
+      - Kalau ada judul laporan (baris berawalan emoji), semua teks sebelum
+        judul itu dibuang. Kalau tidak ada judul, teks tidak dipotong.
+    Mengembalikan "" kalau tidak ada yang tersisa (pemanggil memakai ringkasan).
+    """
+    baris = [b for b in (teks or "").strip().splitlines() if not _BARIS_STATUS.match(b)]
+    judul = next((i for i, b in enumerate(baris) if _awal_judul(b)), None)
+    if judul:
+        baris = baris[judul:]
+    while baris and (not baris[-1].strip() or _BARIS_PEMISAH.match(baris[-1])):
+        baris.pop()
+    while baris and (not baris[0].strip() or _BARIS_PEMISAH.match(baris[0])):
+        baris.pop(0)
+    return "\n".join(baris).strip()
+
+
 class _BatasWaktuHabis(Exception):
     """Batas waktu agent habis (bukan kegagalan LLM)."""
 
@@ -811,7 +852,7 @@ def run_hermes_agent(
                 print(f"      [HERMES] step {step} -> SELESAI | STATUS: {status or '?'}")
                 return {
                     "ok": True,
-                    "alert": text,
+                    "alert": _bersihkan_teks_alert(text) or None,
                     "status": status,
                     "reason": reason,
                     "trace": trace,
@@ -945,7 +986,7 @@ def run_hermes_agent(
         print(f"      [HERMES] step {max_steps + 1} -> KESIMPULAN DIPAKSA | STATUS: {status or '?'}")
         return {
             "ok": True,
-            "alert": text,
+            "alert": _bersihkan_teks_alert(text) or None,
             "status": status,
             "reason": reason,
             "trace": trace,

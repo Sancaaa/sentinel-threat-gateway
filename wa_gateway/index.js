@@ -881,10 +881,19 @@ function namaFileKarantina(namaAsli) {
   return `${Date.now()}_${acak}_${dasar || "berkas.bin"}`;
 }
 
-// Batas unduhan lampiran. Sama dengan batas unggah VirusTotal publik; berkas
-// lebih besar tidak bisa dipindai Core, jadi mengunduhnya hanya memakan disk
-// dan memori — dan membuka jalan bagi pengirim yang sengaja membanjiri server.
-const BATAS_UKURAN_BERKAS = 32 * 1024 * 1024;
+// Batas unduhan dokumen (bawaan 150 MB; SENTINEL_BATAS_UNDUH_MB di .env).
+//
+// ⚠️  DULU 32 MB, dengan alasan "sama dengan batas unggah VirusTotal". Alasan
+// itu keliru sejak APK dibongkar di server sendiri: kasus nyata 2026-09-26,
+// `app-arm64-v8a-release.apk` 44 MB (build Flutter — ukuran seperti ini biasa
+// untuk APK sungguhan) tidak pernah sampai ke pembongkar APK, sehingga user
+// hanya menerima "belum diperiksa". Cek hash juga tidak dibatasi ukuran.
+//
+// Satu batas untuk SEMUA dokumen, tidak dibedakan per ekstensi: nama file
+// dikendalikan pengirim, jadi APK 44 MB yang dinamai `foto.jpg` akan lolos
+// kalau batas besar hanya berlaku untuk `.apk`. Batas tetap ada supaya
+// pengirim tidak bisa membanjiri disk server.
+const BATAS_UKURAN_BERKAS = (Number(process.env.SENTINEL_BATAS_UNDUH_MB) || 150) * 1024 * 1024;
 
 /**
  * Unduh lampiran ke folder karantina. TIDAK PERNAH melempar. Mengembalikan:
@@ -904,35 +913,47 @@ async function unduhKeKarantina(media, sessionKey, jenisMedia = "document") {
     dilewati: { nama, ukuran_byte: ukuran, alasan },
   });
 
-  if (ukuran > BATAS_UKURAN_BERKAS) {
+  const batas = jenisMedia === "image" ? BATAS_UKURAN_GAMBAR : BATAS_UKURAN_BERKAS;
+  const teksBatas = `melebihi batas pemindaian ${Math.round(batas / 1024 / 1024)} MB`;
+
+  if (ukuran > batas) {
     console.warn(
       `[${sessionKey}] ⚠️  Lampiran ${ukuran} byte melebihi batas ` +
-        `${BATAS_UKURAN_BERKAS} byte — tidak diunduh, dilaporkan ke Core.`,
+        `${batas} byte — tidak diunduh, dilaporkan ke Core.`,
     );
-    return lewati(`melebihi batas pemindaian ${BATAS_UKURAN_BERKAS / 1024 / 1024} MB`);
+    return lewati(teksBatas);
   }
 
+  // Ditulis BERTAHAP ke disk, tidak ditampung utuh di memori: beberapa
+  // lampiran 150 MB sekaligus bisa membuat proses gateway kehabisan memori.
+  const file_path = path.join(QUARANTINE_DIR, namaFileKarantina(nama));
+  let fd = null;
   try {
     fs.mkdirSync(QUARANTINE_DIR, { recursive: true });
     const stream = await downloadContentFromMessage(media, jenisMedia);
-    const potongan = [];
+    fd = fs.openSync(file_path, "w");
     let total = 0;
     for await (const chunk of stream) {
       total += chunk.length;
       // `fileLength` datang dari pengirim, jadi tidak dipercaya penuh.
-      if (total > BATAS_UKURAN_BERKAS) throw new Error("melebihi batas ukuran");
-      potongan.push(chunk);
+      if (total > batas) throw new Error("melebihi batas ukuran");
+      fs.writeSync(fd, chunk);
     }
-    const file_path = path.join(QUARANTINE_DIR, namaFileKarantina(nama));
-    fs.writeFileSync(file_path, Buffer.concat(potongan));
+    fs.closeSync(fd);
+    fd = null;
     return { path: file_path };
   } catch (err) {
     console.error(`[${sessionKey}] Gagal mengunduh lampiran: ${err.message}`);
-    return lewati(
-      err.message === "melebihi batas ukuran"
-        ? `melebihi batas pemindaian ${BATAS_UKURAN_BERKAS / 1024 / 1024} MB`
-        : "gagal diunduh dari WhatsApp",
-    );
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch (e) {}
+    }
+    // Berkas setengah jadi tidak boleh tertinggal di karantina.
+    try {
+      fs.rmSync(file_path, { force: true });
+    } catch (e) {}
+    return lewati(err.message === "melebihi batas ukuran" ? teksBatas : "gagal diunduh dari WhatsApp");
   }
 }
 

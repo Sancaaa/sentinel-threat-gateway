@@ -50,6 +50,10 @@ JENIS_CEK_REPUTASI = _ft.JENIS_PROGRAM | JENIS_ARSIP | JENIS_OFFICE | {"pdf", "h
 KEDALAMAN_MAKS = 2
 BATAS_ANAK = 50
 
+# Batas unggah API publik VirusTotal. Program yang lebih besar hanya dicek
+# hash-nya (tidak ada batas ukuran untuk hash).
+BATAS_UNGGAH_VT = 32 * 1024 * 1024
+
 
 def temuan(kode: str, tingkat: str, penjelasan: str, **detail) -> Dict[str, Any]:
     assert tingkat in URUTAN_TINGKAT, tingkat
@@ -634,6 +638,13 @@ def _cek_virustotal(path, sha256, info, konteks, hasil):
         hasil["catatan"].append(
             "File ini belum pernah dilihat VirusTotal (dokumen tidak diunggah demi privasi).")
         return
+    if os.path.getsize(path) > BATAS_UNGGAH_VT:
+        # API publik VirusTotal menolak unggahan > 32 MB. Hash-nya sudah dicek
+        # di atas; isi program besar tetap diperiksa pembongkar lokal (APK dll.).
+        hasil["catatan"].append(
+            "Program ini lebih besar dari 32 MB sehingga tidak diunggah ke VirusTotal; "
+            "yang dicek hanya sidik jarinya (hash) dan isinya dibongkar di server SENTINEL.")
+        return
     konteks["log"]("    -> Program baru, mengunggah ke VirusTotal...")
     up = vt["upload"](path)
     hasil["threat_findings"]["virustotal"] = up
@@ -651,8 +662,26 @@ def _cek_virustotal(path, sha256, info, konteks, hasil):
             f"Unggahan ke VirusTotal gagal ({up.get('error')}); tidak ada vonis VirusTotal.")
 
 
+def _batas_clamav() -> int:
+    """Harus sama dengan StreamMaxLength clamd di server (CLAMD_BATAS_MB, bawaan 40)."""
+    try:
+        return int(float(os.getenv("CLAMD_BATAS_MB", "40")) * 1024 * 1024)
+    except ValueError:
+        return 40 * 1024 * 1024
+
+
 def _cek_clamav(path, konteks, hasil):
     """Tahap 2: mesin antivirus lokal untuk SEMUA jenis file (docs §5.8)."""
+    batas = _batas_clamav()
+    if os.path.getsize(path) > batas:
+        # Terbukti pada clamd 1.4.3 sungguhan: di atas StreamMaxLength koneksi
+        # diputus di tengah jalan. Mengirim 150 MB hanya untuk diputus adalah
+        # pemborosan — catat sebagai "tidak dipindai", pemeriksa lain tetap jalan.
+        hasil["threat_findings"]["clamav_checked"] = False
+        hasil["threat_findings"]["clamav_unchecked_reason"] = (
+            f"file terlalu besar untuk ClamAV (> {batas // (1024 * 1024)} MB, "
+            f"lihat StreamMaxLength/CLAMD_BATAS_MB)")
+        return
     r = konteks["clamav"](path)
     hasil["threat_findings"]["clamav_checked"] = bool(r.get("checked"))
     if r.get("checked") and r.get("found"):

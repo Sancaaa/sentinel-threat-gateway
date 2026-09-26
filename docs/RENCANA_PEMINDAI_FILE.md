@@ -256,6 +256,8 @@ LocalSocket /var/run/clamav/clamd.ctl   # bawaan Ubuntu; SENTINEL mencarinya oto
 CLAMD_SOCKET=/var/run/clamav/clamd.ctl
 ```
 
+**File besar (perbaikan 2026-09-26, kasus APK 44 MB):** gateway kini mengunduh dokumen sampai 150 MB (`SENTINEL_BATAS_UNDUH_MB`). Supaya ClamAV ikut memindai file sebesar itu, naikkan `StreamMaxLength 160M` di `clamd.conf` **dan** set `CLAMD_BATAS_MB=160` di `.env`. Kalau dibiarkan 40, file di atas 40 MB tidak dikirim ke ClamAV (dicatat "tidak dipindai ClamAV"), tetapi tetap dibongkar pemeriksa lain (APK, arsip, dll.) dan dicek hash-nya.
+
 Cara memastikan dari server: `echo PING | socat - UNIX-CONNECT:/var/run/clamav/clamd.ctl` harus membalas `PONG`, lalu log Core menampilkan `-> ClamAV: bersih` (bukan `[!] ClamAV tidak memindai`) untuk file yang masuk.
 
 Kalau RAM tidak cukup untuk ClamAV, SENTINEL tetap berjalan: file dilaporkan "tidak dipindai ClamAV" (bukan bersih), dan semua pemeriksa lain (APK, PDF, HTML, arsip, Office, skrip, QR, VirusTotal, MalwareBazaar) tetap aktif.

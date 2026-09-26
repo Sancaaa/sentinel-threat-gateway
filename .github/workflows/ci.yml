@@ -130,6 +130,11 @@ jobs:
       - name: Uji skala & antrean persisten
         run: python -m pytest scripts/test_skala.py -q
 
+      # Kasus nyata: APK 44 MB tidak dibongkar (batas unduh 32 MB) dan balasan
+      # Hermes memuat paragraf "berpikir" + baris STATUS ke user.
+      - name: Uji file besar & pembersihan jawaban Hermes
+        run: python -m pytest scripts/test_file_besar.py -q
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
