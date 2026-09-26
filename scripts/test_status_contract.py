@@ -292,7 +292,9 @@ def test_error_logs_keep_stack_frames_without_exception_message(core, capsys, ro
     if route == "ingest":
         core.run_hermes_agent.side_effect = fail_in_external_service
         response = ingest(core)
-        handler = "process_threat_pipeline"
+        # Kegagalan Hermes kini ditangkap di tahap analisis (bukan menggagalkan
+        # seluruh pipeline), supaya ringkasan pemindai tetap bisa dikirim.
+        handler = "_analisis_pesan"
     else:
         core.generate_hermes_alert.side_effect = fail_in_external_service
         with TestClient(core.app) as client:

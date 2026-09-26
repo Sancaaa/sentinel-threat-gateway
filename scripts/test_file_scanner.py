@@ -282,5 +282,133 @@ def test_llm_max_retries_dibatasi(monkeypatch):
     assert all(kw.get("max_retries") == 1 for kw in dibuat)
 
 
+# ─── Fase 1: kecepatan ──────────────────────────────────────────────────
+
+import threading  # noqa: E402
+import time  # noqa: E402
+
+
+def _pdf_berlink(core_mod, nama, urls):
+    import fitz
+    doc = fitz.open()
+    page = doc.new_page()
+    for i, u in enumerate(urls):
+        page.insert_link({"kind": fitz.LINK_URI, "uri": u,
+                          "from": fitz.Rect(50, 20 + i * 8, 300, 27 + i * 8)})
+    p = Path(core_mod.QUARANTINE_DIR) / nama
+    doc.save(str(p))
+    return str(p)
+
+
+def _lambat(detik, hasil):
+    def f(*a, **k):
+        time.sleep(detik)
+        return hasil
+    return f
+
+
+def test_k1_link_dicek_paralel(core, monkeypatch):
+    monkeypatch.setattr(core, "analyze_url_heuristics", _lambat(0.3, {"risk_verdict": "LOW_RISK"}))
+    urls = [f"https://d{i}.invalid/x" for i in range(8)]
+    t0 = time.monotonic()
+    core.process_threat_pipeline(OWNER, "whatsapp", None, urls, "X", "", MESSAGE_ID)
+    durasi = time.monotonic() - t0
+    assert core.analyze_url_heuristics is not None
+    assert durasi < 1.2, f"8 link × 0,3 dtk berurutan = 2,4 dtk; paralel harus jauh lebih cepat ({durasi:.2f})"
+
+
+def test_k2_link_dari_file_dibatasi_per_domain(core, monkeypatch):
+    dicek = []
+    monkeypatch.setattr(core, "analyze_url_heuristics",
+                        lambda u, *a, **k: dicek.append(u) or {"risk_verdict": "LOW_RISK"})
+    urls = [f"https://beda{i}.invalid/p" for i in range(40)] + \
+           [f"https://sama.invalid/hal{i}" for i in range(30)]
+    path = _pdf_berlink(core, "banyak.pdf", urls)
+    core.process_threat_pipeline(OWNER, "whatsapp", path, [], "X", "", MESSAGE_ID)
+    assert len(dicek) == core.BATAS_URL_FILE
+    konteks = core.run_hermes_agent.call_args.args[0]
+    assert any("TIDAK diperiksa" in c for c in konteks["catatan_file"])
+
+
+def test_k3_cek_link_berbatas_waktu_bukan_aman(core, monkeypatch):
+    monkeypatch.setattr(core, "BATAS_TAHAP_URL_DETIK", 0.3)
+    monkeypatch.setattr(core, "analyze_url_heuristics", _lambat(2.0, {"risk_verdict": "LOW_RISK"}))
+    t0 = time.monotonic()
+    core.process_threat_pipeline(OWNER, "whatsapp", None, ["https://lambat.invalid/"], "X", "", MESSAGE_ID)
+    assert time.monotonic() - t0 < 1.5
+    sinyal = core.run_hermes_agent.call_args.args[0]["url_sinyal_lemah"]
+    assert sinyal and "belum diperiksa, bukan aman" in sinyal[0]["signals"][0]
+
+
+def _lampiran_apk_besar():
+    return {"nama": "Undangan.apk", "ukuran_byte": 40 * 1024 * 1024, "alasan": "melebihi batas"}
+
+
+def test_k3_hermes_berbatas_waktu_pakai_ringkasan_pemindai(core, monkeypatch):
+    monkeypatch.setattr(core, "BATAS_HERMES_DETIK", 0.2)
+    core.run_hermes_agent.side_effect = _lambat(5.0, {"ok": True, "alert": "lambat", "status": "SAFE"})
+    t0 = time.monotonic()
+    core.process_threat_pipeline(OWNER, "whatsapp", None, [], "X", "", MESSAGE_ID, _lampiran_apk_besar())
+    assert time.monotonic() - t0 < 3.0
+    teks = core.send_alert_to_user.call_args.args[2]
+    assert "BERISIKO TINGGI" in teks and "Undangan.apk" in teks
+
+
+def test_hermes_crash_tetap_kirim_ringkasan(core):
+    core.run_hermes_agent.side_effect = RuntimeError("down")
+    core.process_threat_pipeline(OWNER, "whatsapp", None, [], "X", "", MESSAGE_ID, _lampiran_apk_besar())
+    assert core.send_alert_to_user.call_count == 1
+    assert "BERISIKO TINGGI" in core.send_alert_to_user.call_args.args[2]
+
+
+def test_agent_berhenti_saat_batas_waktu(monkeypatch):
+    from scripts import ai_hermes
+    monkeypatch.setattr(ai_hermes, "PANITIA_API_KEY", "p")
+    llm = Mock()
+    monkeypatch.setattr(ai_hermes, "_call_llm", llm)
+    r = ai_hermes.run_hermes_agent({"x": 1}, fallback_scan_json={"a": 1}, batas_waktu_detik=0)
+    assert r["timed_out"] is True and r["alert"] is None
+    llm.assert_not_called()   # tidak ada panggilan LLM (juga tidak untuk fallback)
+
+
+def test_k4_critical_langsung_tanpa_hermes_dan_link_dijinakkan(core):
+    core.check_url_safebrowsing.return_value = {"is_threat": True}
+    core.process_threat_pipeline(OWNER, "whatsapp", None, ["https://jahat.invalid/login"],
+                                 "X", "", MESSAGE_ID)
+    core.run_hermes_agent.assert_not_called()
+    teks = core.send_alert_to_user.call_args.args[2]
+    assert "BAHAYA" in teks
+    assert "hxxps://jahat[.]invalid/login" in teks and "https://jahat.invalid" not in teks
+
+
+def test_k6_pesan_identik_berurutan_dari_cache(core):
+    for _ in range(3):
+        core.process_threat_pipeline(OWNER, "whatsapp", None, ["https://x.invalid/"], "G", "m", "M")
+    assert core.run_hermes_agent.call_count == 1
+    assert core.analyze_url_heuristics.call_count == 1
+
+
+def test_k6_pesan_identik_bersamaan_digabung(core, monkeypatch):
+    core.run_hermes_agent.side_effect = _lambat(0.4, {"ok": True, "alert": "r", "status": "SUSPICIOUS"})
+    th = [threading.Thread(target=core.process_threat_pipeline,
+                           args=(f"62811100000{i}", "whatsapp", None, ["https://grup.invalid/"],
+                                 "Anggota di Grup 'G'", "klik ini", f"M{i}")) for i in range(5)]
+    [t.start() for t in th]
+    [t.join(10) for t in th]
+    assert core.run_hermes_agent.call_count == 1           # 5 client, 1 analisis
+    penerima = sorted(c.args[0] for c in core.send_alert_to_user.call_args_list)
+    assert penerima == [f"62811100000{i}" for i in range(5)]  # tetap 5 alert
+
+
+def test_k6_file_identik_dipindai_sekali(core, monkeypatch):
+    panggil = []
+    asli = core.pindai_file
+    monkeypatch.setattr(core, "pindai_file", lambda *a, **k: panggil.append(1) or asli(*a, **k))
+    for i in range(2):
+        p = _file_karantina(core, f"{i}_x_a.pdf", PDF_MINI)
+        core.process_threat_pipeline(OWNER, "whatsapp", p, [], "X", f"pesan beda {i}", f"M{i}")
+    assert len(panggil) == 1
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
