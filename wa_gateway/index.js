@@ -7,6 +7,15 @@ const path = require("path");
 const qrcodeTerminal = require("qrcode-terminal");
 const NodeCache = require("node-cache");
 
+// libsignal (dipakai Baileys) memanggil `console.info("Closing session:", session)`
+// dan mencetak SELURUH objek sesi Signal — remoteIdentityKey, baseKey, rantai
+// ratchet — ke log pm2. Kunci enkripsi tidak boleh pernah ada di log. Kode
+// kita sendiri tidak memakai console.info, jadi hanya argumen string yang
+// diteruskan: judul lognya tetap terlihat, objek kuncinya dibuang.
+const _consoleInfo = console.info.bind(console);
+console.info = (...args) =>
+  _consoleInfo(...args.filter((a) => typeof a === "string"));
+
 let makeWASocket,
   useMultiFileAuthState,
   downloadContentFromMessage,
@@ -1945,7 +1954,8 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
     const isi = bukaIsiPesan(msg.message);
     let text = ambilTeksPesan(isi);
 
-    // Log incoming messages di Gateway untuk debugging
+    // Log incoming messages di Gateway untuk debugging. Isi pesan TIDAK
+    // ditulis — hanya panjangnya. Log pm2 bukan tempat menyimpan chat user.
     if (isGateway && text.trim()) {
       const jidType = sender_id?.includes("@lid")
         ? "LID"
@@ -1955,7 +1965,7 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
             ? "GROUP"
             : "OTHER";
       console.log(
-        `[Gateway] 📩 Pesan masuk dari ${jidType}: ${sender_id} | fromMe: ${isFromMe} | text: "${text.substring(0, 50)}"`,
+        `[Gateway] 📩 Pesan masuk dari ${jidType}: ${sender_id} | fromMe: ${isFromMe} | panjang=${text.length}`,
       );
     }
 
