@@ -319,7 +319,7 @@ def _sinyal_rantai_redirect(url: str) -> list:
         return []
 
 
-def process_threat_pipeline(
+async def process_threat_pipeline(
     sender_id: str,
     platform: str,
     file_path: str = None,
@@ -789,7 +789,7 @@ async def ingest_message(
 
 # ---------- [P3] Chat Interaktif ----------
 
-def process_chat_reply(payload: ChatPayload):
+async def process_chat_reply(payload: ChatPayload):
     """
     [P3] Background task untuk memproses balasan chat interaktif dari user.
     Mengambil histori percakapan, menambahkan pesan baru, dan memanggil AI
