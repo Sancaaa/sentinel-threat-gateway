@@ -284,5 +284,30 @@ def test_lifecycle_logs_correlate_without_chat_content(core, capsys):
     assert PRIVATE_MESSAGE[:30] not in output
 
 
+@pytest.mark.parametrize("route", ["ingest", "chat"])
+def test_error_logs_keep_stack_frames_without_exception_message(core, capsys, route):
+    def fail_in_external_service(*args, **kwargs):
+        raise RuntimeError(PRIVATE_MESSAGE)
+
+    if route == "ingest":
+        core.run_hermes_agent.side_effect = fail_in_external_service
+        response = ingest(core)
+        handler = "process_threat_pipeline"
+    else:
+        core.generate_hermes_alert.side_effect = fail_in_external_service
+        with TestClient(core.app) as client:
+            response = client.post("/webhook/chat", json={
+                "sender_id": OWNER, "platform": "whatsapp", "message": PRIVATE_MESSAGE,
+                "msg_id": MESSAGE_ID,
+            }, headers={"X-API-Key": "offline-test-key"})
+        handler = "process_chat_reply"
+    assert response.status_code == 200
+    output = capsys.readouterr().out
+    assert MESSAGE_ID in output and "RuntimeError" in output
+    assert handler in output and "fail_in_external_service" in output
+    assert 'File "' in output and ", line " in output
+    assert PRIVATE_MESSAGE not in output
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

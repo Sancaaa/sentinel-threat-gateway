@@ -1,6 +1,7 @@
 import os
 import uuid
 import logging
+import traceback
 import requests
 from dotenv import load_dotenv
 load_dotenv()
@@ -778,7 +779,8 @@ def process_threat_pipeline(
             print(f"[Pipeline] {log_context} ✅ Alert terkirim ke {sender_id}")
 
     except Exception as e:
-        print(f"[Pipeline Error] {log_context} jenis={type(e).__name__}")
+        print(f"[Pipeline Error] {log_context} jenis={type(e).__name__}\n"
+              f"{''.join(traceback.format_tb(e.__traceback__))}")
     finally:
         if cleanup_path:
             try:
@@ -902,7 +904,8 @@ def process_chat_reply(payload: ChatPayload):
             _BALASAN_TERAKHIR[payload.sender_id] = ai_reply.strip()
 
     except Exception as e:
-        print(f"[Chat Error] msg_id={payload.msg_id!r} jenis={type(e).__name__}")
+        print(f"[Chat Error] msg_id={payload.msg_id!r} jenis={type(e).__name__}\n"
+              f"{''.join(traceback.format_tb(e.__traceback__))}")
 
 
 @app.post("/webhook/chat")
