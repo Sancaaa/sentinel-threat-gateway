@@ -678,8 +678,127 @@ const authenticateApiKey = (req, res, next) => {
   next();
 };
 
+// ─── Deteksi link ─────────────────────────────────────────────────────────
+//
+// ==================== KENAPA TIDAK CUKUP `http://` DAN `www.` ====================
+//
+// Versi lama hanya mengenali link yang diawali `http(s)://` atau `www.`.
+// Padahal bentuk yang PALING sering dipakai penipu di WhatsApp justru tanpa
+// keduanya — dan WhatsApp tetap menampilkannya sebagai link yang bisa diklik:
+//
+//     "bit.ly/hadiah123"                -> dulu: tidak terdeteksi
+//     "klik bca-verifikasi.xyz/login"   -> dulu: tidak terdeteksi
+//     "s.id/promo"                      -> dulu: tidak terdeteksi
+//
+// Dan link tanpa skema yang SUDAH terdeteksi (`www.x.com`) pun dikirim ke Core
+// apa adanya: `urlparse("www.x.com/a").netloc == ""` dan `requests` menolaknya
+// (MissingSchema). Pemeriksaan TLD, pembacaan halaman, dan rantai redirect
+// gagal diam-diam. Karena itu semua link tanpa skema dinormalisasi ke
+// `http://...` sebelum dikirim — `http` supaya rantai redirect ke `https`
+// tetap bisa diikuti.
+
+// Domain polos TANPA path hanya diterima kalau TLD-nya nyata. Tanpa daftar ini
+// "laporan.pdf", "Pak.Budi", atau "node.js" ikut dipindai. Dengan path/port
+// (`xxx.yyy/...`) TLD apa pun diterima: itu sinyal link yang kuat.
+const TLD_NEGARA = new Set(
+  ("ac ad ae af ag ai al am ao aq ar as at au aw ax az ba bb bd be bf bg bh bi bj bm bn bo br bs " +
+    "bt bw by bz ca cc cd cf cg ch ci ck cl cm cn co cr cu cv cw cx cy cz de dj dk dm do dz ec ee " +
+    "eg er es et eu fi fj fk fm fo fr ga gd ge gf gg gh gi gl gm gn gp gq gr gs gt gu gw gy hk hm " +
+    "hn hr ht hu id ie il im in io iq ir is it je jm jo jp ke kg kh ki km kn kp kr kw ky kz la lb " +
+    "lc li lk lr ls lt lu lv ly ma mc md me mg mh mk ml mm mn mo mp mq mr ms mt mu mv mw mx my mz " +
+    "na nc ne nf ng ni nl no np nr nu nz om pa pe pf pg ph pk pl pm pn pr ps pt pw py qa re ro rs " +
+    "ru rw sa sb sc sd se sg sh si sk sl sm sn so sr ss st su sv sx sy sz tc td tf tg th tj tk tl " +
+    "tm tn to tr tt tv tw tz ua ug uk us uy uz va vc ve vg vi vn vu wf ws ye yt za zm zw").split(" "),
+);
+// gTLD umum, ditambah yang sering disalahgunakan untuk phishing. `zip` dan
+// `mov` sengaja ADA walau bentrok dengan nama berkas: domain seperti
+// "microsoft-update.zip" adalah teknik phishing nyata, dan salah tangkap hanya
+// berarti satu pemindaian yang berakhir SAFE (senyap), bukan alert palsu.
+const TLD_GENERIK = new Set(
+  ("com net org info biz gov edu int mil app dev xyz top site online shop store click link live " +
+    "club icu buzz vip fun space website tech cloud work life today world win bid loan zip mov lol " +
+    "cam rest bar monster cyou sbs cfd quest beauty hair skin mobi pro asia bio blog news email " +
+    "support services digital network center company solutions agency media group web page one " +
+    "best help host press tel name").split(" "),
+);
+
+// Karakter tak terlihat yang bisa disisipkan ke dalam link supaya lolos
+// deteksi (mis. "bit​.ly/x") sementara tetap terbaca oleh korban.
+const KARAKTER_TAK_TERLIHAT = /[­​-‍⁠﻿]/g;
+
+const POLA_URL_BERSKEMA = /https?:\/\/[^\s<>"]+/giu;
+
+// Label domain: huruf/angka Unicode (menangkap homograf seperti "bса.com" yang
+// memakai huruf Kirilik) dan tanda hubung di tengah. `(?<!...)` mencegah
+// potongan email ("budi@gmail.com") dan potongan token lain ikut tertangkap.
+// Tidak ada kuantifier bertumpuk yang bisa saling berebut karakter, jadi
+// tidak rentan ReDoS (diuji dengan input jahat).
+const POLA_DOMAIN_POLOS =
+  /(?<![\p{L}\p{N}@._\-\/:])((?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?\.)+(?:(\p{L}{2,24})|(xn--[a-z0-9-]{1,59}))|(?:\d{1,3}\.){3}\d{1,3})(:\d{2,5})?([\/?#][^\s<>"]*)?/giu;
+
+// Satu pesan berisi ratusan link bukan percakapan wajar — itu cara membanjiri
+// scanner dan kuota VirusTotal/LLM. Sepuluh pertama sudah cukup untuk alert.
+const BATAS_URL_PER_PESAN = 10;
+
+/** Buang tanda baca penutup kalimat yang ikut menempel di akhir link. */
+function rapikanAkhirUrl(url) {
+  let hasil = url.replace(/[.,;:!?'"»”’…]+$/u, "");
+  const pasangan = { ")": "(", "]": "[", "}": "{" };
+  for (;;) {
+    const akhir = hasil.slice(-1);
+    const buka = pasangan[akhir];
+    if (!buka) break;
+    // Kurung penutup hanya dibuang kalau tidak punya pasangan di dalam link
+    // itu sendiri — "wiki/Foo_(bar)" harus tetap utuh.
+    if (hasil.split(buka).length >= hasil.split(akhir).length) break;
+    hasil = hasil.slice(0, -1).replace(/[.,;:!?'"»”’…]+$/u, "");
+  }
+  return hasil;
+}
+
+function ipv4Sah(ip) {
+  return ip.split(".").every((b) => Number(b) <= 255);
+}
+
 function extractUrls(text) {
-  return text.match(/https?:\/\/[^\s<>"]+|www\.[^\s<>"]+/g) || [];
+  const bersih = String(text || "").replace(KARAKTER_TAK_TERLIHAT, "");
+  const hasil = [];
+
+  // 1. Link berskema: diambil apa adanya (termasuk host yang tidak lazim,
+  //    mis. `http://localhost:8080`), lalu DIHAPUS dari teks supaya domainnya
+  //    tidak terhitung dua kali di langkah 2.
+  const sisa = bersih.replace(POLA_URL_BERSKEMA, (cocok) => {
+    const url = rapikanAkhirUrl(cocok);
+    if (/^https?:\/\/[^\/?#\s]/i.test(url)) hasil.push(url);
+    return " ";
+  });
+
+  // 2. Domain polos tanpa skema.
+  for (const m of sisa.matchAll(POLA_DOMAIN_POLOS)) {
+    const [, host, tldHuruf, tldPunycode, port, jalur] = m;
+    const adaJalurAtauPort = Boolean(jalur || port);
+    const adalahIp = !tldHuruf && !tldPunycode;
+
+    let diterima;
+    if (adalahIp) {
+      // IP polos tanpa path/port terlalu sering berupa angka biasa.
+      diterima = adaJalurAtauPort && ipv4Sah(host);
+    } else {
+      const tld = (tldHuruf || tldPunycode).toLowerCase();
+      diterima =
+        adaJalurAtauPort ||
+        /^www\./i.test(host) ||
+        Boolean(tldPunycode) ||
+        TLD_NEGARA.has(tld) ||
+        TLD_GENERIK.has(tld);
+    }
+    if (!diterima) continue;
+
+    const url = rapikanAkhirUrl(m[0]);
+    hasil.push(`http://${url}`);
+  }
+
+  return [...new Set(hasil)].slice(0, BATAS_URL_PER_PESAN);
 }
 
 /**
