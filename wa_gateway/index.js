@@ -169,9 +169,28 @@ function pesanKeBotSendiri(sock, sender_id) {
   const kred = sock?.authState?.creds;
   const nomorSesi = (sock?.user?.id || "").split(":")[0].split("@")[0];
   const lidDariCreds = (kred?.me?.lid || "").split(":")[0].split("@")[0];
-  const lidDariNomor = nomorSesi ? lidDariNomor(nomorSesi) : null;
 
-  return [nomorSesi, lidDariCreds, lidDariNomor]
+  // ⚠️  NAMANYA SENGAJA BERBEDA DARI FUNGSINYA.
+  //
+  // Versi sebelumnya menulis `const lidDariNomor = ... lidDariNomor(nomorSesi)`.
+  // Di JavaScript, `const lidDariNomor` menaungi (shadow) fungsi luar bernama
+  // sama di SELURUH blok tempat ia dideklarasikan — bukan sejak baris itu saja.
+  // Jadi pemanggilan di sisi kanan tanda `=` mengenai dirinya sendiri, yang saat
+  // itu masih berada di Temporal Dead Zone, dan melempar ReferenceError dengan
+  // pesan yang persis sama seperti deklarasi yang salah urutan:
+  //
+  //     ReferenceError: Cannot access 'lidDariNomor' before initialization
+  //
+  // Fungsinya sendiri sudah benar dan sudah dideklarasikan jauh di atas. Tidak
+  // ada yang perlu dipindah — yang salah hanya nama variabel lokalnya.
+  //
+  // Dan yang membuat ini berbahaya: pemanggilnya ada di dalam handler
+  // `messages.upsert`, jadi setiap pesan masuk sesudah penautan QR mematikan
+  // handler sesi itu. Yang terlihat di chat bukan crash, melainkan bot yang
+  // diam — bug yang persis sama bentuknya dengan yang sedang kita perbaiki.
+  const lidSesi = nomorSesi ? lidDariNomor(nomorSesi) : null;
+
+  return [nomorSesi, lidDariCreds, lidSesi]
     .filter(Boolean)
     .some((idSesi) => idSesi === angkaPengirim);
 }
