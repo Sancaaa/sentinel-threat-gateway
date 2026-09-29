@@ -108,6 +108,9 @@ from test_file_scanner import _file_karantina  # noqa: E402
 
 
 def test_pipeline_qr_berbahaya_alert(core):
+    # CRITICAL pun kini diselidiki Hermes; Hermes gagal -> alert cadangan
+    # dari pemindai. Yang diuji di sini: isi alert cadangan itu.
+    core.run_hermes_agent.return_value["alert"] = ""
     core.check_url_safebrowsing.return_value = {"is_threat": True}
     p = _file_karantina(core, "1_ab_promo.png", gambar_qr("https://hadiah-palsu.invalid/klaim"))
     core.process_threat_pipeline(OWNER, "whatsapp", p, [], "X", "", MESSAGE_ID)

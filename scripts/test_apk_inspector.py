@@ -163,12 +163,15 @@ def tanpa_vt(monkeypatch):
         hash_result={"status": "SKIPPED", "checked": False, "error": "uji"}))
 
 
-def test_pipeline_pencuri_otp_alert_langsung_tanpa_hermes(core, tanpa_vt):
+def test_pipeline_pencuri_otp_alert_cadangan_bila_hermes_gagal(core, tanpa_vt):
+    # CRITICAL pun kini diselidiki Hermes; Hermes gagal -> alert cadangan
+    # dari pemindai. Yang diuji di sini: isi alert cadangan itu.
+    core.run_hermes_agent.return_value["alert"] = ""
     p = _file_karantina(core, "1_ab_Undangan Pernikahan.apk", F.apk(F.manifest(izin=SMS), dex=TELEGRAM_DEX))
     t0 = time.monotonic()
     core.process_threat_pipeline(OWNER, "whatsapp", p, [], "X", "", MESSAGE_ID)
     assert time.monotonic() - t0 < 5
-    core.run_hermes_agent.assert_not_called()
+    core.run_hermes_agent.assert_called_once()
     teks = core.send_alert_to_user.call_args.args[2]
     assert "BAHAYA" in teks and "PENCURI OTP" in teks and "Undangan Pernikahan.apk" in teks
 

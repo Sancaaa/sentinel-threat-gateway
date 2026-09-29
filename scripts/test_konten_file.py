@@ -317,12 +317,15 @@ from test_status_contract import core, OWNER, MESSAGE_ID  # noqa: E402,F401
 from test_file_scanner import _file_karantina  # noqa: E402
 
 
-def test_pipeline_lampiran_html_phishing_langsung_bahaya(core, monkeypatch):
+def test_pipeline_lampiran_html_phishing_cadangan_bila_hermes_gagal(core, monkeypatch):
+    # CRITICAL pun kini diselidiki Hermes; Hermes gagal -> alert cadangan
+    # dari pemindai. Yang diuji di sini: isi alert cadangan itu.
+    core.run_hermes_agent.return_value["alert"] = ""
     monkeypatch.setattr(file_scanner, "_vt_bawaan", lambda: vt_tiruan(
         hash_result={"status": "SKIPPED", "checked": False, "error": "uji"}))
     p = _file_karantina(core, "1_ab_KlikBCA.html", PHISING_BCA)
     core.process_threat_pipeline(OWNER, "whatsapp", p, [], "X", "", MESSAGE_ID)
-    core.run_hermes_agent.assert_not_called()
+    core.run_hermes_agent.assert_called_once()
     teks = core.send_alert_to_user.call_args.args[2]
     assert "BAHAYA" in teks and "BCA" in teks
 

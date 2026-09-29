@@ -386,8 +386,9 @@ def test_safe_answer_admits_unchecked_safe_browsing(core):
 
 
 def test_danger_alert_explains_why(core):
+    hermes_gagal(core)
     core.check_url_safebrowsing.return_value = {"is_threat": True, "threat_type": "MALWARE"}
-    assert ingest(core, diminta_user=True).status_code == 200
+    assert ingest(core).status_code == 200
     (_, _, teks, _), _ = core.send_alert_to_user.call_args_list[0]
     assert "*Kenapa berbahaya:*" in teks
     assert "Google Safe Browsing mencatatnya sebagai *malware* — situs ini diketahui" in teks
@@ -405,6 +406,7 @@ def test_safe_answer_includes_clamav_and_osint(core):
 
 
 def test_clamav_detection_on_page_is_dangerous(core):
+    hermes_gagal(core)
     core._clamav_halaman.return_value = {"checked": True, "found": True, "nama": "Html.Phishing.Bank-1"}
     assert ingest(core).status_code == 200  # pemantauan pasif pun kena
     (_, _, teks, _), _ = core.send_alert_to_user.call_args_list[0]
@@ -415,6 +417,7 @@ def test_clamav_detection_on_page_is_dangerous(core):
 
 
 def test_osint_scam_link_shown_on_danger_when_user_asked(core):
+    hermes_gagal(core)
     core.check_url_safebrowsing.return_value = {"is_threat": True, "threat_type": "SOCIAL_ENGINEERING"}
     core._osint_domain.return_value = {"diperiksa": True, "jumlah": 2, "kaitan_penipuan": True}
     assert ingest(core, diminta_user=True).status_code == 200
@@ -452,6 +455,7 @@ def test_osint_domain_failure_is_not_clean(core, monkeypatch):
     ("Budi", True, "• Dari: Anda sendiri — dikirim ke SENTINEL untuk dicek"),
 ])
 def test_deterministic_alert_has_summary(core, pengirim, diminta, harapan):
+    hermes_gagal(core)
     core.check_url_safebrowsing.return_value = {"is_threat": True, "threat_type": "MALWARE"}
     assert ingest(core, original_sender=pengirim, diminta_user=diminta).status_code == 200
     (_, _, teks, _), _ = core.send_alert_to_user.call_args_list[0]
@@ -511,28 +515,35 @@ def test_hermes_report_status_badge_follows_core_not_llm(core):
     assert teks.splitlines()[1] == "\u26a0\ufe0f *Status: Mencurigakan*"
 
 
-def _tunggu_panggilan(mock, n, detik=3.0):
-    import time
-    batas = time.monotonic() + detik
-    while mock.call_count < n and time.monotonic() < batas:
-        time.sleep(0.02)
-    return mock.call_count
-
-
-def test_critical_user_request_sends_quick_alert_then_hermes_report(core):
+def test_critical_user_request_sends_single_hermes_report(core):
+    # Keputusan pemilik proyek: user yang bertanya cukup menerima SATU pesan —
+    # laporan Hermes, tanpa alert singkat lebih dulu.
     core.check_url_safebrowsing.return_value = {"is_threat": True, "threat_type": "MALWARE"}
     core.run_hermes_agent.return_value["alert"] = LAPORAN_HERMES
     assert ingest(core, diminta_user=True).status_code == 200
-    assert _tunggu_panggilan(core.send_alert_to_user, 2) == 2
-    (_, _, cepat, _), _ = core.send_alert_to_user.call_args_list[0]
-    (_, _, susulan, _), _ = core.send_alert_to_user.call_args_list[1]
-    assert "SENTINEL \u2014 BAHAYA" in cepat           # alert singkat tidak menunggu Hermes
-    assert susulan.splitlines()[1] == "\U0001f6a8 *Status: BERBAHAYA*"
-    assert "HASIL PENYELIDIKAN" in susulan
-
-
-def test_critical_passive_does_not_call_hermes(core):
-    core.check_url_safebrowsing.return_value = {"is_threat": True, "threat_type": "MALWARE"}
-    assert ingest(core).status_code == 200
-    core.run_hermes_agent.assert_not_called()
+    core.run_hermes_agent.assert_called_once()
     core.send_alert_to_user.assert_called_once()
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args
+    assert teks.splitlines()[1] == "\U0001f6a8 *Status: BERBAHAYA*"
+    assert "HASIL PENYELIDIKAN" in teks and "SENTINEL \u2014 BAHAYA" not in teks
+
+
+def test_critical_user_request_falls_back_when_hermes_fails(core):
+    core.check_url_safebrowsing.return_value = {"is_threat": True, "threat_type": "MALWARE"}
+    hermes_gagal(core)
+    assert ingest(core, diminta_user=True).status_code == 200
+    core.send_alert_to_user.assert_called_once()
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args
+    assert "SENTINEL \u2014 BAHAYA" in teks and "*Kenapa berbahaya:*" in teks
+
+
+def test_critical_passive_sends_single_hermes_report(core):
+    # Keputusan pemilik proyek: pemantauan pasif pun cukup SATU pesan —
+    # laporan Hermes, tanpa alert singkat lebih dulu.
+    core.check_url_safebrowsing.return_value = {"is_threat": True, "threat_type": "MALWARE"}
+    core.run_hermes_agent.return_value["alert"] = LAPORAN_HERMES
+    assert ingest(core).status_code == 200
+    core.run_hermes_agent.assert_called_once()
+    core.send_alert_to_user.assert_called_once()
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args
+    assert teks.splitlines()[1] == "\U0001f6a8 *Status: BERBAHAYA*"

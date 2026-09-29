@@ -1001,30 +1001,6 @@ def _hias_laporan_hermes(teks: str, risk: str, ringkasan: Optional[list]) -> str
                      + list(ringkasan or []) + badan).strip()
 
 
-def _kirim_laporan_susulan(future, risk: str, ringkasan: list, sender_id: str,
-                           platform: str, msg_id: Optional[str], log_context: str) -> None:
-    """
-    Laporan Hermes untuk pesan CRITICAL yang diminta user. Alert singkat sudah
-    terkirim lebih dulu (tanpa menunggu Hermes); ini penjelasan lengkapnya.
-    Dipanggil sebagai callback future Hermes — tidak boleh melempar.
-    """
-    try:
-        hasil = future.result()
-        teks = (hasil or {}).get("alert")
-        if not teks:
-            print(f"[Pipeline] {log_context} Laporan susulan Hermes kosong — tidak dikirim.")
-            return
-        teks = _hias_laporan_hermes(teks, risk, ringkasan)
-        riwayat = CHAT_MEMORY.get(sender_id)
-        if isinstance(riwayat, list):
-            riwayat.append({"role": "assistant", "content": teks})
-        hasil_kirim = send_alert_to_user(sender_id, platform, teks, msg_id)
-        print(f"[Pipeline] {log_context} Laporan susulan Hermes "
-              f"{'terkirim' if hasil_kirim.get('ok') else 'GAGAL terkirim'} ke {sender_id}")
-    except Exception as e:
-        print(f"[Pipeline Error] {log_context} Laporan susulan gagal jenis={type(e).__name__}")
-
-
 def _jadwalkan_cek_vt(tertunda: dict, file_path: str, sender_id: str, platform: str,
                       msg_id: Optional[str]) -> None:
     """Program yang baru diunggah ke VirusTotal: cek ulang hasilnya di latar belakang."""
@@ -1036,8 +1012,7 @@ def _jadwalkan_cek_vt(tertunda: dict, file_path: str, sender_id: str, platform: 
 
 def _analisis_pesan(scan_report, log_context, t_mulai, sisa_waktu, urls_pesan, sha_file,
                     file_path, lampiran_dilewati, sender_id, platform, original_sender,
-                    original_message, msg_id, kunci_hasil, diminta_user=False,
-                    wadah_susulan: Optional[list] = None):
+                    original_message, msg_id, kunci_hasil, diminta_user=False):
     """Analisis lengkap satu pesan. Kembalikan (risk, teks_alert)."""
     # --- Lapis 2: PINDAI ISI FILE (scripts/file_scanner.py) ---------------
     #
@@ -1137,35 +1112,12 @@ def _analisis_pesan(scan_report, log_context, t_mulai, sisa_waktu, urls_pesan, s
             ),
         }
 
-    # --- ⚡ Alert awal: bukti sudah pasti, jangan tunggu Hermes -------------
-    #
-    # Hermes tidak bisa mengubah CRITICAL (tidak pernah menurunkan), jadi
-    # menunggunya hanya menunda peringatan 25-60 dtk. Pada APK pencuri OTP,
-    # detik-detik itu adalah waktu korban menginstal.
-    #
-    # Kalau user SENDIRI yang bertanya ke bot, Hermes tetap menyelidiki di
-    # latar belakang dan laporan lengkapnya dikirim menyusul — alert singkat
-    # tidak ikut tertunda.
-    if risk == "CRITICAL":
-        print(f"[Pipeline] {log_context} Bukti CRITICAL dari pemindai — alert langsung "
-              f"tanpa menunggu Hermes (kode {_KODE_VERSI}).")
-        teks = teks_cadangan(risk)
-        _CACHE_HASIL.simpan(kunci_hasil, {"risk": risk, "alert": teks, "vt_tertunda": vt_tertunda})
-        if diminta_user and wadah_susulan is not None:
-            # Dimulai oleh pemanggil SESUDAH alert singkat terkirim. Kalau
-            # dimulai di sini, Hermes yang cepat selesai (cache, gagal instan)
-            # bisa mengirim laporan lengkap MENDAHULUI alert singkatnya.
-            konteks = konteks_hermes()
-
-            def mulai_susulan():
-                print(f"[Lapis 5] {log_context} Hermes menyelidiki untuk laporan susulan...")
-                _EKSEKUTOR_HERMES.submit(
-                    run_hermes_agent, konteks, fallback_scan_json=scan_report,
-                    batas_waktu_detik=BATAS_HERMES_DETIK,
-                ).add_done_callback(lambda f: _kirim_laporan_susulan(
-                    f, risk, ringkasan, sender_id, platform, msg_id, log_context))
-            wadah_susulan.append(mulai_susulan)
-        return risk, teks, False
+    # CRITICAL TIDAK lagi dikirim sebagai alert singkat tanpa Hermes. Keputusan
+    # pemilik proyek (2026-09-29): setiap alert cukup SATU pesan — laporan
+    # penyelidikan Hermes — juga untuk pemantauan pasif. Harganya: alert
+    # CRITICAL tertunda selama Hermes bekerja (≤ BATAS_HERMES_DETIK). Hermes
+    # tidak bisa menurunkan CRITICAL (`_worse`), dan kalau gagal/melewati batas,
+    # `teks_cadangan` tetap dikirim.
 
     # --- Foto biasa: senyap, tanpa Hermes -------------------------------------
     #
@@ -1281,7 +1233,6 @@ def process_threat_pipeline(
         # kuota VirusTotal, N kali Hermes). Kuncinya TIDAK memuat sender_id:
         # isi yang sama menghasilkan alert yang sama, siapa pun penerimanya.
         # `diminta_user` ikut kunci: alertnya memuat OSINT, alert pasif tidak.
-        susulan = []  # diisi _analisis_pesan: laporan Hermes untuk CRITICAL yang diminta user
         kunci_hasil = repr((sha_file, tuple(urls_pesan), repr(lampiran_dilewati),
                             original_sender or "", original_message or "", diminta_user))
         with _KUNCI_ANALISIS:
@@ -1319,7 +1270,7 @@ def process_threat_pipeline(
                     risk, ai_warning, dari_hermes = _analisis_pesan(
                         scan_report, log_context, t_mulai, sisa_waktu, urls_pesan, sha_file,
                         file_path, lampiran_dilewati, sender_id, platform, original_sender,
-                        original_message, msg_id, kunci_hasil, diminta_user, susulan)
+                        original_message, msg_id, kunci_hasil, diminta_user)
         finally:
             if pemilik_analisis:
                 with _KUNCI_ANALISIS:
@@ -1365,10 +1316,6 @@ def process_threat_pipeline(
                   f"HTTP {hasil_kirim.get('status_code')}) — {hasil_kirim.get('error')}")
         else:
             print(f"[Pipeline] {log_context} ✅ Alert terkirim ke {sender_id}")
-            # Laporan penyelidikan lengkap (CRITICAL yang diminta user) baru
-            # dimulai SETELAH alert singkat sampai, supaya urutannya terjaga.
-            for mulai in susulan:
-                mulai()
 
     except Exception as e:
         print(f"[Pipeline Error] {log_context} jenis={type(e).__name__}\n"

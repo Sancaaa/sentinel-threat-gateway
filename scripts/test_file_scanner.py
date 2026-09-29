@@ -371,11 +371,14 @@ def test_agent_berhenti_saat_batas_waktu(monkeypatch):
     llm.assert_not_called()   # tidak ada panggilan LLM (juga tidak untuk fallback)
 
 
-def test_k4_critical_langsung_tanpa_hermes_dan_link_dijinakkan(core):
+def test_k4_critical_cadangan_bila_hermes_gagal_dan_link_dijinakkan(core):
+    # CRITICAL pun kini diselidiki Hermes; Hermes gagal -> alert cadangan
+    # dari pemindai. Yang diuji di sini: isi alert cadangan itu.
+    core.run_hermes_agent.return_value["alert"] = ""
     core.check_url_safebrowsing.return_value = {"is_threat": True}
     core.process_threat_pipeline(OWNER, "whatsapp", None, ["https://jahat.invalid/login"],
                                  "X", "", MESSAGE_ID)
-    core.run_hermes_agent.assert_not_called()
+    core.run_hermes_agent.assert_called_once()
     teks = core.send_alert_to_user.call_args.args[2]
     assert "BAHAYA" in teks
     assert "hxxps://jahat[.]invalid/login" in teks and "https://jahat.invalid" not in teks
