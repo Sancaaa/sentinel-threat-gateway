@@ -847,7 +847,7 @@ def _info_file(file_path: Optional[str], hasil_file: Optional[dict],
 def _susun_ringkasan(original_sender: Optional[str], diminta_user: bool, jumlah_url: int,
                      jenis_file: Optional[str] = None, ukuran_file: Optional[int] = None) -> list:
     """
-    Blok "📋 Ringkasan": dari siapa, di mana, dan apa isinya. Hanya untuk
+    Blok "📋 Info pesan": dari siapa, di mana, dan apa isinya. Hanya untuk
     pesan yang disusun deterministik — alert Hermes sudah memuat pengirim
     (lihat SYSTEM_PROMPT di ai_hermes.py).
     """
@@ -871,7 +871,7 @@ def _susun_ringkasan(original_sender: Optional[str], diminta_user: bool, jumlah_
                    + (f", {_ukuran_terbaca(ukuran_file)}" if ukuran_file else ""))
     if jumlah_url:
         isi.append(f"{jumlah_url} link")
-    baris = ["📋 *Ringkasan*", f"• Dari: {dari}"]
+    baris = ["📋 *Info pesan*", f"• Dari: {dari}"]
     if isi:
         baris.append(f"• Isi: {' + '.join(isi)}")
     return baris + [""]
@@ -948,6 +948,83 @@ def _susun_jawaban_aman(urls: list, nama_file: Optional[str],
     return "\n".join(baris)
 
 
+_LENCANA_STATUS = {
+    "SAFE": "✅ *Status: Tidak ditemukan tanda bahaya*",
+    "SUSPICIOUS": "⚠️ *Status: Mencurigakan*",
+    "HIGH": "⚠️ *Status: Berisiko tinggi*",
+    "CRITICAL": "🚨 *Status: BERBAHAYA*",
+}
+
+_POLA_TAUTAN = re.compile(
+    r"\b(https?://)?((?:[a-z0-9-]+\.)+([a-z]{2,24}))(?![\w-])", re.I)
+# Nama file di laporan (`undangan.apk`) bukan domain — jangan dijinakkan.
+_EKSTENSI_BUKAN_DOMAIN = {"apk", "pdf", "exe", "msi", "jar", "zip", "rar", "doc", "docx",
+                          "xls", "xlsx", "ppt", "pptx", "jpg", "jpeg", "png", "txt", "html",
+                          "js", "json"}
+
+
+def _jinakkan_teks(teks: str) -> str:
+    """
+    Jinakkan setiap link/domain di teks bebas (laporan LLM) supaya tidak bisa
+    diklik. Cukup skema + host: tanpa host yang utuh WhatsApp tidak membuat
+    link, dan path (`/forms/...`) tetap terbaca.
+    """
+    def ganti(m):
+        skema, host, tld = m.group(1), m.group(2), m.group(3)
+        if not skema and tld.lower() in _EKSTENSI_BUKAN_DOMAIN:
+            return m.group(0)
+        return ((skema or "").replace("http", "hxxp") + host.replace(".", "[.]"))
+    return _POLA_TAUTAN.sub(ganti, teks or "")
+
+
+def _judul_laporan(baris: str) -> bool:
+    b = baris.strip().lstrip("*_ ")
+    return bool(b) and (ord(b[0]) >= 0x2600 or ord(b[0]) == 0x2139)
+
+
+def _hias_laporan_hermes(teks: str, risk: str, ringkasan: Optional[list]) -> str:
+    """
+    Laporan Hermes + bagian yang TIDAK boleh diserahkan ke LLM:
+      - lencana status dari keputusan akhir Core (bisa lebih parah dari
+        pendapat Hermes, lihat `_worse`);
+      - blok 📋 Info pesan (pengirim/grup sudah dibersihkan);
+      - semua link di teks dijinakkan.
+    """
+    baris = _jinakkan_teks(teks).strip().splitlines()
+    if baris and _judul_laporan(baris[0]):
+        judul, badan = baris[0], baris[1:]
+    else:
+        judul, badan = "*🔍 HASIL PENYELIDIKAN SENTINEL*", baris
+    while badan and not badan[0].strip():
+        badan.pop(0)
+    return "\n".join([judul, _LENCANA_STATUS.get(risk, _LENCANA_STATUS["SUSPICIOUS"]), ""]
+                     + list(ringkasan or []) + badan).strip()
+
+
+def _kirim_laporan_susulan(future, risk: str, ringkasan: list, sender_id: str,
+                           platform: str, msg_id: Optional[str], log_context: str) -> None:
+    """
+    Laporan Hermes untuk pesan CRITICAL yang diminta user. Alert singkat sudah
+    terkirim lebih dulu (tanpa menunggu Hermes); ini penjelasan lengkapnya.
+    Dipanggil sebagai callback future Hermes — tidak boleh melempar.
+    """
+    try:
+        hasil = future.result()
+        teks = (hasil or {}).get("alert")
+        if not teks:
+            print(f"[Pipeline] {log_context} Laporan susulan Hermes kosong — tidak dikirim.")
+            return
+        teks = _hias_laporan_hermes(teks, risk, ringkasan)
+        riwayat = CHAT_MEMORY.get(sender_id)
+        if isinstance(riwayat, list):
+            riwayat.append({"role": "assistant", "content": teks})
+        hasil_kirim = send_alert_to_user(sender_id, platform, teks, msg_id)
+        print(f"[Pipeline] {log_context} Laporan susulan Hermes "
+              f"{'terkirim' if hasil_kirim.get('ok') else 'GAGAL terkirim'} ke {sender_id}")
+    except Exception as e:
+        print(f"[Pipeline Error] {log_context} Laporan susulan gagal jenis={type(e).__name__}")
+
+
 def _jadwalkan_cek_vt(tertunda: dict, file_path: str, sender_id: str, platform: str,
                       msg_id: Optional[str]) -> None:
     """Program yang baru diunggah ke VirusTotal: cek ulang hasilnya di latar belakang."""
@@ -959,7 +1036,8 @@ def _jadwalkan_cek_vt(tertunda: dict, file_path: str, sender_id: str, platform: 
 
 def _analisis_pesan(scan_report, log_context, t_mulai, sisa_waktu, urls_pesan, sha_file,
                     file_path, lampiran_dilewati, sender_id, platform, original_sender,
-                    original_message, msg_id, kunci_hasil, diminta_user=False):
+                    original_message, msg_id, kunci_hasil, diminta_user=False,
+                    wadah_susulan: Optional[list] = None):
     """Analisis lengkap satu pesan. Kembalikan (risk, teks_alert)."""
     # --- Lapis 2: PINDAI ISI FILE (scripts/file_scanner.py) ---------------
     #
@@ -1041,17 +1119,53 @@ def _analisis_pesan(scan_report, log_context, t_mulai, sisa_waktu, urls_pesan, s
 
     vt_tertunda = hasil_file.get("vt_tertunda") if hasil_file else None
 
+    def konteks_hermes():
+        return {
+            "scan_id": scan_report["scan_id"],
+            "nama_file": scan_report["filename"],
+            "pesan_pengirim": original_message or "-",
+            "pengirim": original_sender or "Unknown",
+            "status_deterministik": risk,
+            "temuan": scan_report["threat_findings"],
+            "url_sinyal_lemah": weak_signal_urls,
+            "temuan_file": temuan_file,
+            "catatan_file": catatan,
+            "catatan": (
+                "Status deterministik sudah ditetapkan oleh scanner. Tugas Anda "
+                "memverifikasi dan menaikkan status ke SUSPICIOUS bila ada bukti "
+                "tambahan. Jangan menurunkan status di bawah status deterministik."
+            ),
+        }
+
     # --- ⚡ Alert awal: bukti sudah pasti, jangan tunggu Hermes -------------
     #
     # Hermes tidak bisa mengubah CRITICAL (tidak pernah menurunkan), jadi
     # menunggunya hanya menunda peringatan 25-60 dtk. Pada APK pencuri OTP,
     # detik-detik itu adalah waktu korban menginstal.
+    #
+    # Kalau user SENDIRI yang bertanya ke bot, Hermes tetap menyelidiki di
+    # latar belakang dan laporan lengkapnya dikirim menyusul — alert singkat
+    # tidak ikut tertunda.
     if risk == "CRITICAL":
         print(f"[Pipeline] {log_context} Bukti CRITICAL dari pemindai — alert langsung "
               f"tanpa menunggu Hermes (kode {_KODE_VERSI}).")
         teks = teks_cadangan(risk)
         _CACHE_HASIL.simpan(kunci_hasil, {"risk": risk, "alert": teks, "vt_tertunda": vt_tertunda})
-        return risk, teks
+        if diminta_user and wadah_susulan is not None:
+            # Dimulai oleh pemanggil SESUDAH alert singkat terkirim. Kalau
+            # dimulai di sini, Hermes yang cepat selesai (cache, gagal instan)
+            # bisa mengirim laporan lengkap MENDAHULUI alert singkatnya.
+            konteks = konteks_hermes()
+
+            def mulai_susulan():
+                print(f"[Lapis 5] {log_context} Hermes menyelidiki untuk laporan susulan...")
+                _EKSEKUTOR_HERMES.submit(
+                    run_hermes_agent, konteks, fallback_scan_json=scan_report,
+                    batas_waktu_detik=BATAS_HERMES_DETIK,
+                ).add_done_callback(lambda f: _kirim_laporan_susulan(
+                    f, risk, ringkasan, sender_id, platform, msg_id, log_context))
+            wadah_susulan.append(mulai_susulan)
+        return risk, teks, False
 
     # --- Foto biasa: senyap, tanpa Hermes -------------------------------------
     #
@@ -1062,7 +1176,7 @@ def _analisis_pesan(scan_report, log_context, t_mulai, sisa_waktu, urls_pesan, s
             and not extracted_urls and not tingkat_file):
         print(f"[Pipeline] {log_context} Gambar tanpa QR/link/temuan — senyap tanpa Hermes.")
         _CACHE_HASIL.simpan(kunci_hasil, {"risk": "SAFE", "alert": "", "vt_tertunda": None})
-        return "SAFE", ""
+        return "SAFE", "", False
 
     # --- Pengingat ringan: APK tanpa tanda bahaya ----------------------------
     #
@@ -1078,7 +1192,7 @@ def _analisis_pesan(scan_report, log_context, t_mulai, sisa_waktu, urls_pesan, s
                 + (f"File: *{_nama_file_aman(nama_file)}*\n\n" if nama_file else "")
                 + "\n".join(t["penjelasan"] for t in pengingat))
         _CACHE_HASIL.simpan(kunci_hasil, {"risk": "INFO", "alert": teks, "vt_tertunda": vt_tertunda})
-        return "INFO", teks
+        return "INFO", teks, False
 
     # --- Lapis 5: Hermes agent, dengan batas waktu --------------------------
     # Kode LAMA mencetak "[Lapis 5] Memanggil DeepSeek AI (Hermes)...". Baris
@@ -1087,23 +1201,7 @@ def _analisis_pesan(scan_report, log_context, t_mulai, sisa_waktu, urls_pesan, s
     batas_hermes = max(1.0, min(BATAS_HERMES_DETIK, sisa_waktu() - 2))
     print(f"[Lapis 5] {log_context} Hermes agent menyelidiki... (kode {_KODE_VERSI})")
     t0 = time.monotonic()
-    konteks_hermes = {
-        "scan_id": scan_report["scan_id"],
-        "nama_file": scan_report["filename"],
-        "pesan_pengirim": original_message or "-",
-        "pengirim": original_sender or "Unknown",
-        "status_deterministik": risk,
-        "temuan": scan_report["threat_findings"],
-        "url_sinyal_lemah": weak_signal_urls,
-        "temuan_file": temuan_file,
-        "catatan_file": catatan,
-        "catatan": (
-            "Status deterministik sudah ditetapkan oleh scanner. Tugas Anda "
-            "memverifikasi dan menaikkan status ke SUSPICIOUS bila ada bukti "
-            "tambahan. Jangan menurunkan status di bawah status deterministik."
-        ),
-    }
-    future = _EKSEKUTOR_HERMES.submit(run_hermes_agent, konteks_hermes,
+    future = _EKSEKUTOR_HERMES.submit(run_hermes_agent, konteks_hermes(),
                                       fallback_scan_json=scan_report,
                                       batas_waktu_detik=batas_hermes)
     agent_result = None
@@ -1126,12 +1224,13 @@ def _analisis_pesan(scan_report, log_context, t_mulai, sisa_waktu, urls_pesan, s
         scan_report["agent_fell_back"] = agent_result.get("fell_back", False)
         agent_status = _hermes_status_to_core(agent_result.get("status"), msg_id)
         scan_report["risk_level"] = risk = _worse(risk, agent_status, msg_id=msg_id)
-        teks = agent_result.get("alert") or teks_cadangan(risk)
-    else:
-        teks = teks_cadangan(risk)
+    laporan = (agent_result or {}).get("alert")
+    # Laporan Hermes dihias dengan status akhir Core + ringkasan pengirim.
+    teks = _hias_laporan_hermes(laporan, risk, ringkasan) if laporan else teks_cadangan(risk)
 
-    _CACHE_HASIL.simpan(kunci_hasil, {"risk": risk, "alert": teks, "vt_tertunda": vt_tertunda})
-    return risk, teks
+    _CACHE_HASIL.simpan(kunci_hasil, {"risk": risk, "alert": teks, "vt_tertunda": vt_tertunda,
+                                      "hermes": bool(laporan)})
+    return risk, teks, bool(laporan)
 
 
 def process_threat_pipeline(
@@ -1182,6 +1281,7 @@ def process_threat_pipeline(
         # kuota VirusTotal, N kali Hermes). Kuncinya TIDAK memuat sender_id:
         # isi yang sama menghasilkan alert yang sama, siapa pun penerimanya.
         # `diminta_user` ikut kunci: alertnya memuat OSINT, alert pasif tidak.
+        susulan = []  # diisi _analisis_pesan: laporan Hermes untuk CRITICAL yang diminta user
         kunci_hasil = repr((sha_file, tuple(urls_pesan), repr(lampiran_dilewati),
                             original_sender or "", original_message or "", diminta_user))
         with _KUNCI_ANALISIS:
@@ -1199,6 +1299,7 @@ def process_threat_pipeline(
             tersimpan = _CACHE_HASIL.ambil(kunci_hasil)
             if tersimpan is not None:
                 risk, ai_warning = tersimpan["risk"], tersimpan["alert"]
+                dari_hermes = bool(tersimpan.get("hermes"))
                 print(f"[Pipeline] {log_context} Hasil identik dari cache: Status {risk}.")
                 if tersimpan.get("vt_tertunda") and file_path:
                     _jadwalkan_cek_vt(tersimpan["vt_tertunda"], file_path, sender_id,
@@ -1215,10 +1316,10 @@ def process_threat_pipeline(
                         print(f"[Pipeline] {log_context} [durasi] antre slot analisis: "
                               f"{int(tunggu * 1000)} ms")
                     t_mulai = time.monotonic()
-                    risk, ai_warning = _analisis_pesan(
+                    risk, ai_warning, dari_hermes = _analisis_pesan(
                         scan_report, log_context, t_mulai, sisa_waktu, urls_pesan, sha_file,
                         file_path, lampiran_dilewati, sender_id, platform, original_sender,
-                        original_message, msg_id, kunci_hasil, diminta_user)
+                        original_message, msg_id, kunci_hasil, diminta_user, susulan)
         finally:
             if pemilik_analisis:
                 with _KUNCI_ANALISIS:
@@ -1233,16 +1334,19 @@ def process_threat_pipeline(
                 print(f"[Pipeline] {log_context} Status {risk} — senyap (tidak ada alert dikirim).")
                 return
             # Client sendiri bertanya ke bot. Senyap di sini terlihat seperti bot
-            # rusak, jadi hasil aman tetap dijawab.
-            nama_file = (os.path.basename(file_path).split("_", 2)[-1]
-                         if file_path else None)
-            hasil_file = _CACHE_FILE.ambil(sha_file) if sha_file else None
-            ai_warning = _susun_jawaban_aman(
-                urls_pesan, nama_file, hasil_file,
-                _susun_ringkasan(original_sender, diminta_user, len(urls_pesan),
-                                 *_info_file(file_path, hasil_file, lampiran_dilewati)))
-            print(f"[Pipeline] {log_context} Status {risk} — diminta user, "
-                  f"mengirim jawaban aman ke {sender_id}")
+            # rusak, jadi hasil aman tetap dijawab: laporan penyelidikan Hermes
+            # (sudah dihias di _analisis_pesan) kalau ada, jawaban deterministik
+            # kalau Hermes gagal/melewati batas waktu.
+            if not dari_hermes:
+                nama_file = (os.path.basename(file_path).split("_", 2)[-1]
+                             if file_path else None)
+                hasil_file = _CACHE_FILE.ambil(sha_file) if sha_file else None
+                ai_warning = _susun_jawaban_aman(
+                    urls_pesan, nama_file, hasil_file,
+                    _susun_ringkasan(original_sender, diminta_user, len(urls_pesan),
+                                     *_info_file(file_path, hasil_file, lampiran_dilewati)))
+            print(f"[Pipeline] {log_context} Status {risk} — diminta user, mengirim "
+                  f"{'laporan Hermes' if dari_hermes else 'jawaban aman'} ke {sender_id}")
         else:
             print(f"[Pipeline] {log_context} Status {risk} — mengirim alert ke {sender_id}")
 
@@ -1261,6 +1365,10 @@ def process_threat_pipeline(
                   f"HTTP {hasil_kirim.get('status_code')}) — {hasil_kirim.get('error')}")
         else:
             print(f"[Pipeline] {log_context} ✅ Alert terkirim ke {sender_id}")
+            # Laporan penyelidikan lengkap (CRITICAL yang diminta user) baru
+            # dimulai SETELAH alert singkat sampai, supaya urutannya terjaga.
+            for mulai in susulan:
+                mulai()
 
     except Exception as e:
         print(f"[Pipeline Error] {log_context} jenis={type(e).__name__}\n"

@@ -67,7 +67,8 @@ def test_k7_waktu_antre_tidak_memotong_jatah_hermes(core, monkeypatch):
     _paralel(lambda i: core.process_threat_pipeline(
         f"62811100000{i}", "whatsapp", None, [f"https://antre{i}.invalid/"], "X", "", f"M{i}"), 2)
     teks = [c.args[2] for c in core.send_alert_to_user.call_args_list]
-    assert teks == ["laporan hermes", "laporan hermes"], teks
+    # Laporan Hermes dihias Core (status + ringkasan); yang diuji: bukan ringkasan pemindai.
+    assert len(teks) == 2 and all(t.endswith("laporan hermes") for t in teks), teks
 
 
 # ─── Antrean persisten ──────────────────────────────────────────────────

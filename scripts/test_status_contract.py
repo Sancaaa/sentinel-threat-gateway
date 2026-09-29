@@ -83,6 +83,11 @@ def ingest(core, **overrides):
                            headers={"X-API-Key": "offline-test-key"})
 
 
+def hermes_gagal(core):
+    """Hermes tidak menghasilkan laporan -> Core memakai jawaban deterministik."""
+    core.run_hermes_agent.return_value["alert"] = ""
+
+
 def attachment(core, name="fixture.bin"):
     folder = Path(core.QUARANTINE_DIR)
     folder.mkdir(parents=True, exist_ok=True)
@@ -103,7 +108,9 @@ def test_agent_status_controls_delivery(core, status, expected_risk, alerts, cap
     core.run_hermes_agent.assert_called_once()
     assert core.send_alert_to_user.call_count == alerts
     if alerts:
-        core.send_alert_to_user.assert_called_once_with(OWNER, "whatsapp", "Synthetic report", MESSAGE_ID)
+        (tujuan, platform, teks, msg_id), _ = core.send_alert_to_user.call_args_list[0]
+        assert (tujuan, platform, msg_id) == (OWNER, "whatsapp", MESSAGE_ID)
+        assert "Synthetic report" in teks and "📋 *Info pesan*" in teks
     assert f"Status {expected_risk}" in capsys.readouterr().out
 
 
@@ -324,10 +331,11 @@ if __name__ == "__main__":
 def test_safe_answered_only_when_user_asked_bot(core, diminta_user, alerts, capsys):
     # Link yang dikirim client ke bot ("ini aman?") harus dijawab walau SAFE;
     # pemantauan pasif tetap senyap untuk SAFE.
+    hermes_gagal(core)
     assert ingest(core, diminta_user=diminta_user).status_code == 200
     assert core.send_alert_to_user.call_count == alerts
     if alerts:
-        (tujuan, platform, teks, msg_id), _ = core.send_alert_to_user.call_args
+        (tujuan, platform, teks, msg_id), _ = core.send_alert_to_user.call_args_list[0]
         assert (tujuan, platform, msg_id) == (OWNER, "whatsapp", MESSAGE_ID)
         assert "TIDAK DITEMUKAN TANDA BAHAYA" in teks
         # Link di jawaban dijinakkan, dan isi chat user tidak dikutip.
@@ -339,12 +347,16 @@ def test_safe_answered_only_when_user_asked_bot(core, diminta_user, alerts, caps
 def test_danger_still_alerts_when_user_asked_bot(core):
     core.run_hermes_agent.return_value["status"] = "MALICIOUS"
     assert ingest(core, diminta_user=True).status_code == 200
-    core.send_alert_to_user.assert_called_once_with(OWNER, "whatsapp", "Synthetic report", MESSAGE_ID)
+    (tujuan, platform, teks, msg_id), _ = core.send_alert_to_user.call_args_list[0]
+    assert (tujuan, platform, msg_id) == (OWNER, "whatsapp", MESSAGE_ID)
+    assert "Synthetic report" in teks and "📋 *Info pesan*" in teks
+    core.send_alert_to_user.assert_called_once()
 
 
 def test_safe_answer_explains_what_was_checked(core):
+    hermes_gagal(core)
     assert ingest(core, diminta_user=True).status_code == 200
-    (_, _, teks, _), _ = core.send_alert_to_user.call_args
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args_list[0]
     assert "• Tidak ada di daftar hitam Google Safe Browsing" in teks
     assert "• Halaman tidak berisi formulir password atau data login" in teks
     # Rantai redirect tidak diperiksa (mock) -> tidak boleh diklaim lulus.
@@ -354,19 +366,21 @@ def test_safe_answer_explains_what_was_checked(core):
 
 
 def test_safe_answer_uses_redirect_and_domain_age_facts(core):
+    hermes_gagal(core)
     core._rantai_redirect.return_value = {
         "sinyal": [], "diperiksa": True, "jumlah_hop": 0,
         "domain_akhir": "sentinel-fixture.invalid", "umur_hari": 4400}
     assert ingest(core, diminta_user=True).status_code == 200
-    (_, _, teks, _), _ = core.send_alert_to_user.call_args
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args_list[0]
     assert "Domain sudah terdaftar ±12 tahun" in teks
     assert "Link langsung menuju situsnya, tanpa pengalihan tersembunyi" in teks
 
 
 def test_safe_answer_admits_unchecked_safe_browsing(core):
+    hermes_gagal(core)
     core.check_url_safebrowsing.return_value = {"status": "SKIPPED", "reason": "no key"}
     assert ingest(core, diminta_user=True).status_code == 200
-    (_, _, teks, _), _ = core.send_alert_to_user.call_args
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args_list[0]
     assert "Google Safe Browsing tidak sempat memeriksa" in teks
     assert "daftar hitam" not in teks
 
@@ -374,16 +388,17 @@ def test_safe_answer_admits_unchecked_safe_browsing(core):
 def test_danger_alert_explains_why(core):
     core.check_url_safebrowsing.return_value = {"is_threat": True, "threat_type": "MALWARE"}
     assert ingest(core, diminta_user=True).status_code == 200
-    (_, _, teks, _), _ = core.send_alert_to_user.call_args
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args_list[0]
     assert "*Kenapa berbahaya:*" in teks
     assert "Google Safe Browsing mencatatnya sebagai *malware* — situs ini diketahui" in teks
 
 
 def test_safe_answer_includes_clamav_and_osint(core):
+    hermes_gagal(core)
     core._clamav_halaman.return_value = {"checked": True, "found": False}
     core._osint_domain.return_value = {"diperiksa": True, "jumlah": 3, "kaitan_penipuan": False}
     assert ingest(core, diminta_user=True).status_code == 200
-    (_, _, teks, _), _ = core.send_alert_to_user.call_args
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args_list[0]
     assert "• Antivirus ClamAV memindai isi halaman: tidak ada kode jahat terdeteksi" in teks
     # Domain dijinakkan supaya WhatsApp tidak menjadikannya link.
     assert "• OSINT: *sentinel-fixture[.]invalid* dikenal publik" in teks
@@ -392,7 +407,7 @@ def test_safe_answer_includes_clamav_and_osint(core):
 def test_clamav_detection_on_page_is_dangerous(core):
     core._clamav_halaman.return_value = {"checked": True, "found": True, "nama": "Html.Phishing.Bank-1"}
     assert ingest(core).status_code == 200  # pemantauan pasif pun kena
-    (_, _, teks, _), _ = core.send_alert_to_user.call_args
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args_list[0]
     assert "SENTINEL — BAHAYA" in teks
     assert "ClamAV mendeteksi isi halaman sebagai *Html.Phishing.Bank-1*" in teks
     # OSINT tidak dijalankan untuk pemantauan pasif.
@@ -403,7 +418,7 @@ def test_osint_scam_link_shown_on_danger_when_user_asked(core):
     core.check_url_safebrowsing.return_value = {"is_threat": True, "threat_type": "SOCIAL_ENGINEERING"}
     core._osint_domain.return_value = {"diperiksa": True, "jumlah": 2, "kaitan_penipuan": True}
     assert ingest(core, diminta_user=True).status_code == 200
-    (_, _, teks, _), _ = core.send_alert_to_user.call_args
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args_list[0]
     assert "*phishing/penipuan*" in teks
     assert "OSINT: ada hasil pencarian publik yang mengaitkan" in teks
 
@@ -439,8 +454,8 @@ def test_osint_domain_failure_is_not_clean(core, monkeypatch):
 def test_deterministic_alert_has_summary(core, pengirim, diminta, harapan):
     core.check_url_safebrowsing.return_value = {"is_threat": True, "threat_type": "MALWARE"}
     assert ingest(core, original_sender=pengirim, diminta_user=diminta).status_code == 200
-    (_, _, teks, _), _ = core.send_alert_to_user.call_args
-    assert "📋 *Ringkasan*" in teks
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args_list[0]
+    assert "📋 *Info pesan*" in teks
     assert harapan in teks
     assert "• Isi: 1 link" in teks
 
@@ -455,9 +470,69 @@ def test_summary_neutralises_sender_controlled_text(core):
 
 
 def test_safe_answer_summary_mentions_file_type_and_size(core):
+    hermes_gagal(core)
     file = attachment(core, "123_abc_undangan.pdf")
     assert ingest(core, urls=[], file_path=str(file), diminta_user=True).status_code == 200
-    (_, _, teks, _), _ = core.send_alert_to_user.call_args
-    assert "📋 *Ringkasan*" in teks
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args_list[0]
+    assert "📋 *Info pesan*" in teks
     assert "• Isi: 1 file" in teks and " KB" in teks
     assert "File: *undangan.pdf*" in teks
+
+
+LAPORAN_HERMES = (
+    "*\U0001f50d HASIL PENYELIDIKAN \u2014 STN-UJI*\n\n"
+    "*Ringkasan:* Pengumuman kegiatan dengan tautan `bit.ly/Daftar` dan file undangan.apk.\n\n"
+    "*Yang saya periksa:*\n*1. Tautan bit.ly \u2192 Google Forms*\n"
+    "\u2022 `bit.ly/Daftar` \u2192 https://docs.google.com/forms/abc\n\n"
+    "*Kesimpulan:* Tidak ada bukti berbahaya."
+)
+
+
+def test_safe_user_request_gets_hermes_report_with_summary(core):
+    core.run_hermes_agent.return_value["alert"] = LAPORAN_HERMES
+    assert ingest(core, diminta_user=True, original_sender="Rama").status_code == 200
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args_list[0]
+    baris = teks.splitlines()
+    assert baris[0] == "*\U0001f50d HASIL PENYELIDIKAN \u2014 STN-UJI*"
+    assert baris[1] == "\u2705 *Status: Tidak ditemukan tanda bahaya*"
+    assert "\U0001f4cb *Info pesan*" in teks and "*Ringkasan:* Pengumuman" in teks
+    # Semua link di laporan LLM dijinakkan; nama file tetap terbaca.
+    assert "bit[.]ly/Daftar" in teks and "hxxps://docs[.]google[.]com/forms/abc" in teks
+    assert "bit.ly" not in teks and "docs.google" not in teks
+    assert "undangan.apk" in teks
+
+
+def test_hermes_report_status_badge_follows_core_not_llm(core):
+    # Hermes bilang SAFE, tapi heuristik sudah SUSPICIOUS: lencana ikut Core.
+    core.analyze_url_heuristics.return_value = {"risk_verdict": "SUSPICIOUS", "indicators": ["x"]}
+    core.run_hermes_agent.return_value.update(alert=LAPORAN_HERMES, status="SUSPICIOUS")
+    assert ingest(core).status_code == 200
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args_list[0]
+    assert teks.splitlines()[1] == "\u26a0\ufe0f *Status: Mencurigakan*"
+
+
+def _tunggu_panggilan(mock, n, detik=3.0):
+    import time
+    batas = time.monotonic() + detik
+    while mock.call_count < n and time.monotonic() < batas:
+        time.sleep(0.02)
+    return mock.call_count
+
+
+def test_critical_user_request_sends_quick_alert_then_hermes_report(core):
+    core.check_url_safebrowsing.return_value = {"is_threat": True, "threat_type": "MALWARE"}
+    core.run_hermes_agent.return_value["alert"] = LAPORAN_HERMES
+    assert ingest(core, diminta_user=True).status_code == 200
+    assert _tunggu_panggilan(core.send_alert_to_user, 2) == 2
+    (_, _, cepat, _), _ = core.send_alert_to_user.call_args_list[0]
+    (_, _, susulan, _), _ = core.send_alert_to_user.call_args_list[1]
+    assert "SENTINEL \u2014 BAHAYA" in cepat           # alert singkat tidak menunggu Hermes
+    assert susulan.splitlines()[1] == "\U0001f6a8 *Status: BERBAHAYA*"
+    assert "HASIL PENYELIDIKAN" in susulan
+
+
+def test_critical_passive_does_not_call_hermes(core):
+    core.check_url_safebrowsing.return_value = {"is_threat": True, "threat_type": "MALWARE"}
+    assert ingest(core).status_code == 200
+    core.run_hermes_agent.assert_not_called()
+    core.send_alert_to_user.assert_called_once()
