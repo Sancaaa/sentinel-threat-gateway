@@ -349,8 +349,8 @@ def test_safe_answer_explains_what_was_checked(core):
     assert "• Halaman tidak berisi formulir password atau data login" in teks
     # Rantai redirect tidak diperiksa (mock) -> tidak boleh diklaim lulus.
     assert "pengalihan" not in teks and "Dialihkan" not in teks
-    # Ringkas: judul + link + maks 5 alasan + pengingat.
-    assert teks.count("• ") <= 5
+    # Ringkas: maks 7 alasan di bawah baris "Link:" (ringkasan tidak dihitung).
+    assert teks.split("Link: ", 1)[1].count("• ") <= 7
 
 
 def test_safe_answer_uses_redirect_and_domain_age_facts(core):
@@ -428,3 +428,36 @@ def test_osint_domain_failure_is_not_clean(core, monkeypatch):
     monkeypatch.setattr(ah, "perform_osint_search_detail",
                         Mock(return_value={"hasil": ah.OSINT_KOSONG, "penyedia": None, "dicoba": []}))
     assert asli("contoh.id") == {"diperiksa": False}
+
+
+@pytest.mark.parametrize("pengirim,diminta,harapan", [
+    ("Budi di Grup 'Keluarga Besar'", False, "• Dari: *Budi* di grup *Keluarga Besar*"),
+    ("Budi di Grup Tidak Diketahui", False, "• Dari: *Budi* di sebuah grup"),
+    ("Budi", False, "• Dari: *Budi* lewat chat pribadi"),
+    ("Budi", True, "• Dari: Anda sendiri — dikirim ke SENTINEL untuk dicek"),
+])
+def test_deterministic_alert_has_summary(core, pengirim, diminta, harapan):
+    core.check_url_safebrowsing.return_value = {"is_threat": True, "threat_type": "MALWARE"}
+    assert ingest(core, original_sender=pengirim, diminta_user=diminta).status_code == 200
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args
+    assert "📋 *Ringkasan*" in teks
+    assert harapan in teks
+    assert "• Isi: 1 link" in teks
+
+
+def test_summary_neutralises_sender_controlled_text(core):
+    # Nama pengirim/grup dikendalikan penipu: tidak boleh memalsukan format
+    # atau menyisipkan link yang bisa diklik.
+    baris = core._susun_ringkasan("*SENTINEL AMAN* cek bit.ly/x di Grup 'promo.xyz'", False, 0)
+    teks = "\n".join(baris)
+    assert "bit[.]ly/x" in teks and "promo[.]xyz" in teks
+    assert "*SENTINEL AMAN*" not in teks
+
+
+def test_safe_answer_summary_mentions_file_type_and_size(core):
+    file = attachment(core, "123_abc_undangan.pdf")
+    assert ingest(core, urls=[], file_path=str(file), diminta_user=True).status_code == 200
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args
+    assert "📋 *Ringkasan*" in teks
+    assert "• Isi: 1 file" in teks and " KB" in teks
+    assert "File: *undangan.pdf*" in teks

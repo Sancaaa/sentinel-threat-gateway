@@ -1,4 +1,5 @@
 import os
+import re
 import uuid
 import time
 import logging
@@ -799,17 +800,95 @@ def _alasan_url(d: dict, maks: int = 3, osint: Optional[dict] = None) -> list:
     return (alasan[:1] + catatan + alasan[1:])[:maks]
 
 
+def _teks_luar(s: str, maks: int = 40) -> str:
+    """
+    Nama pengirim/grup dikendalikan pihak luar (pushName, subject grup). Tanpa
+    dibersihkan, penipu bisa menamai dirinya "✅ SENTINEL: aman" atau menitipkan
+    link yang jadi bisa diklik di pesan kita.
+    """
+    s = re.sub(r"[\r\n*_~`]", " ", str(s or ""))
+    s = re.sub(r"\s+", " ", s).strip()
+    s = re.sub(r"(?<=\w)\.(?=\w)", "[.]", s).replace("://", "[:]//")
+    return s if len(s) <= maks else s[:maks - 1].rstrip() + "…"
+
+
+def _nama_file_aman(nama: str) -> str:
+    """Seperti `_teks_luar`, tapi titik ekstensi terakhir dibiarkan terbaca."""
+    dasar, ekst = os.path.splitext(str(nama or ""))
+    ekst = re.sub(r"[^\w.]", "", ekst)[:10]
+    return _teks_luar(dasar, 55) + ekst
+
+
+_NAMA_JENIS_FILE = {"apk": "aplikasi Android (APK)", "exe": "program Windows (EXE)",
+                    "msi": "installer Windows (MSI)", "pdf": "dokumen PDF",
+                    "gambar": "gambar", "skrip": "skrip"}
+
+
+def _ukuran_terbaca(b: int) -> str:
+    if b >= 1024 * 1024:
+        return f"{b / 1024 / 1024:.1f} MB".replace(".", ",")
+    return f"{max(1, b // 1024)} KB"
+
+
+def _info_file(file_path: Optional[str], hasil_file: Optional[dict],
+               lampiran_dilewati: Optional[dict]) -> tuple:
+    """(jenis_file, ukuran_byte) untuk ringkasan; (None, None) kalau tidak ada file."""
+    if file_path:
+        try:
+            ukuran = os.path.getsize(file_path)
+        except OSError:
+            ukuran = None
+        return (hasil_file or {}).get("jenis", ""), ukuran
+    if lampiran_dilewati:
+        return "", lampiran_dilewati.get("ukuran_byte") or None
+    return None, None
+
+
+def _susun_ringkasan(original_sender: Optional[str], diminta_user: bool, jumlah_url: int,
+                     jenis_file: Optional[str] = None, ukuran_file: Optional[int] = None) -> list:
+    """
+    Blok "📋 Ringkasan": dari siapa, di mana, dan apa isinya. Hanya untuk
+    pesan yang disusun deterministik — alert Hermes sudah memuat pengirim
+    (lihat SYSTEM_PROMPT di ai_hermes.py).
+    """
+    if diminta_user:
+        dari = "Anda sendiri — dikirim ke SENTINEL untuk dicek"
+    else:
+        s = str(original_sender or "")
+        m = re.match(r"^(.*) di Grup '(.*)'$", s)
+        if m:
+            dari = f"*{_teks_luar(m.group(1))}* di grup *{_teks_luar(m.group(2))}*"
+        elif s.endswith(" di Grup Tidak Diketahui"):
+            dari = f"*{_teks_luar(s[:-len(' di Grup Tidak Diketahui')])}* di sebuah grup"
+        else:
+            dari = f"*{_teks_luar(s or 'Tidak diketahui')}* lewat chat pribadi"
+
+    isi = []
+    if jenis_file is not None:
+        nama = ("" if jenis_file in ("", "tidak_dikenal")
+                else _NAMA_JENIS_FILE.get(jenis_file, jenis_file.replace("_", " ")))
+        isi.append("1 file" + (f" {nama}" if nama else "")
+                   + (f", {_ukuran_terbaca(ukuran_file)}" if ukuran_file else ""))
+    if jumlah_url:
+        isi.append(f"{jumlah_url} link")
+    baris = ["📋 *Ringkasan*", f"• Dari: {dari}"]
+    if isi:
+        baris.append(f"• Isi: {' + '.join(isi)}")
+    return baris + [""]
+
+
 def _susun_alert_deterministik(risk: str, nama_file: Optional[str], temuan_file: list,
                                url_berbahaya: list, catatan: list,
-                               alasan_url: Optional[list] = None) -> str:
+                               alasan_url: Optional[list] = None,
+                               ringkasan: Optional[list] = None) -> str:
     """
     Alert tanpa LLM: dipakai saat bukti sudah pasti (CRITICAL — tidak perlu
     menunggu Hermes) atau saat Hermes melewati batas waktu. Setiap kalimat
     berasal dari temuan pemindai, bukan tebakan.
     """
-    baris = [_JUDUL_RISIKO.get(risk, _JUDUL_RISIKO["SUSPICIOUS"]), ""]
+    baris = [_JUDUL_RISIKO.get(risk, _JUDUL_RISIKO["SUSPICIOUS"]), ""] + (ringkasan or [])
     if nama_file:
-        baris.append(f"File: *{nama_file}*")
+        baris.append(f"File: *{_nama_file_aman(nama_file)}*")
     for u in url_berbahaya[:5]:
         baris.append(f"Link berbahaya: {_jinakkan_url(u)}")
     temuan_utama = sorted((t for t in temuan_file if t["tingkat"] != "INFO"),
@@ -832,16 +911,17 @@ def _susun_alert_deterministik(risk: str, nama_file: Optional[str], temuan_file:
 
 
 def _susun_jawaban_aman(urls: list, nama_file: Optional[str],
-                        hasil_file: Optional[dict] = None) -> str:
+                        hasil_file: Optional[dict] = None,
+                        ringkasan: Optional[list] = None) -> str:
     """
     Jawaban untuk link/file yang DIKIRIM client ke bot dan hasilnya SAFE.
     Sengaja tidak menjanjikan "pasti aman": pemeriksaan hanya bisa bilang
     tidak ada tanda bahaya yang ditemukan — dan menyebut apa saja yang dicek.
     """
-    baris = ["✅ *SENTINEL — TIDAK DITEMUKAN TANDA BAHAYA*", ""]
+    baris = ["✅ *SENTINEL — TIDAK DITEMUKAN TANDA BAHAYA*", ""] + (ringkasan or [])
     ada_alasan = False
     if nama_file:
-        baris.append(f"File: *{nama_file}*")
+        baris.append(f"File: *{_nama_file_aman(nama_file)}*")
         tf = (hasil_file or {}).get("threat_findings") or {}
         if "clamav_checked" in tf:
             baris.append("• Antivirus ClamAV memindai file ini: tidak ada virus terdeteksi"
@@ -952,10 +1032,12 @@ def _analisis_pesan(scan_report, log_context, t_mulai, sisa_waktu, urls_pesan, s
     risk = scan_report["risk_level"]
     nama_file = (os.path.basename(file_path).split("_", 2)[-1] if file_path
                  else (lampiran_dilewati or {}).get("nama"))
+    ringkasan = _susun_ringkasan(original_sender, diminta_user, len(urls_pesan),
+                                 *_info_file(file_path, hasil_file, lampiran_dilewati))
 
     def teks_cadangan(r):
         return _susun_alert_deterministik(r, nama_file, temuan_file, url_berbahaya, catatan,
-                                          alasan_bahaya)
+                                          alasan_bahaya, ringkasan)
 
     vt_tertunda = hasil_file.get("vt_tertunda") if hasil_file else None
 
@@ -992,7 +1074,8 @@ def _analisis_pesan(scan_report, log_context, t_mulai, sisa_waktu, urls_pesan, s
     pengingat = [t for t in temuan_file if t["tingkat"] == "INFO"]
     if risk == "SAFE" and pengingat and not urls_pesan and not weak_signal_urls:
         teks = ("ℹ️ *SENTINEL — PENGINGAT*\n\n"
-                + (f"File: *{nama_file}*\n\n" if nama_file else "")
+                + "\n".join(ringkasan) + "\n"
+                + (f"File: *{_nama_file_aman(nama_file)}*\n\n" if nama_file else "")
                 + "\n".join(t["penjelasan"] for t in pengingat))
         _CACHE_HASIL.simpan(kunci_hasil, {"risk": "INFO", "alert": teks, "vt_tertunda": vt_tertunda})
         return "INFO", teks
@@ -1153,8 +1236,11 @@ def process_threat_pipeline(
             # rusak, jadi hasil aman tetap dijawab.
             nama_file = (os.path.basename(file_path).split("_", 2)[-1]
                          if file_path else None)
+            hasil_file = _CACHE_FILE.ambil(sha_file) if sha_file else None
             ai_warning = _susun_jawaban_aman(
-                urls_pesan, nama_file, _CACHE_FILE.ambil(sha_file) if sha_file else None)
+                urls_pesan, nama_file, hasil_file,
+                _susun_ringkasan(original_sender, diminta_user, len(urls_pesan),
+                                 *_info_file(file_path, hasil_file, lampiran_dilewati)))
             print(f"[Pipeline] {log_context} Status {risk} — diminta user, "
                   f"mengirim jawaban aman ke {sender_id}")
         else:
