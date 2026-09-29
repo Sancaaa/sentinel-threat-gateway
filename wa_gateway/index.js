@@ -2689,6 +2689,11 @@ async function createSession(sessionKey, isGateway = false, opts = {}) {
                 original_message: text,
                 msg_id: idPesan,
                 lampiran_dilewati,
+                // Client sendiri mengirim link ini ke bot untuk dicek, jadi
+                // hasil SAFE pun harus dijawab. Pemantauan pasif
+                // (tanganiPesanClient) TIDAK mengirim flag ini: di sana SAFE
+                // tetap senyap supaya client tidak dibanjiri pesan "aman".
+                diminta_user: true,
               },
               { headers: { "X-API-Key": CORE_API_KEY }, timeout: 15000 },
             );

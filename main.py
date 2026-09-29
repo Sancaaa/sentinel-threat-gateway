@@ -118,6 +118,9 @@ class IngestPayload(BaseModel):
     # {"nama": str, "ukuran_byte": int, "alasan": str}. Tanpa ini pesannya
     # hilang tanpa alert.
     lampiran_dilewati: Optional[dict] = None
+    # True = client sendiri mengirim link/file ke BOT untuk dicek ("ini aman?").
+    # Hasil SAFE tetap dijawab. False = pemantauan pasif: SAFE tetap senyap.
+    diminta_user: bool = False
 
     @field_validator("platform")
     @classmethod
@@ -633,6 +636,23 @@ def _susun_alert_deterministik(risk: str, nama_file: Optional[str], temuan_file:
     return "\n".join(baris)
 
 
+def _susun_jawaban_aman(urls: list, nama_file: Optional[str]) -> str:
+    """
+    Jawaban untuk link/file yang DIKIRIM client ke bot dan hasilnya SAFE.
+    Sengaja tidak menjanjikan "pasti aman": pemeriksaan hanya bisa bilang
+    tidak ada tanda bahaya yang ditemukan.
+    """
+    baris = ["✅ *SENTINEL — TIDAK DITEMUKAN TANDA BAHAYA*", ""]
+    if nama_file:
+        baris.append(f"File: *{nama_file}*")
+    for u in urls[:5]:
+        baris.append(f"Link: {_jinakkan_url(u)}")
+    baris += ["", "Pemeriksaan kami tidak menemukan tanda phishing atau malware.",
+              "", "Tetap waspada: jangan masukkan password, OTP, PIN, atau data "
+              "rekening kalau halamannya memintanya tanpa alasan jelas."]
+    return "\n".join(baris)
+
+
 def _jadwalkan_cek_vt(tertunda: dict, file_path: str, sender_id: str, platform: str,
                       msg_id: Optional[str]) -> None:
     """Program yang baru diunggah ke VirusTotal: cek ulang hasilnya di latar belakang."""
@@ -821,6 +841,7 @@ def process_threat_pipeline(
     msg_id: str = None,
     lampiran_dilewati: dict = None,
     id_antrean: int = None,
+    diminta_user: bool = False,
 ):
     # Starlette menjalankan fungsi sinkron ini di threadpool.
     log_context = f"msg_id={msg_id!r}"
@@ -904,10 +925,18 @@ def process_threat_pipeline(
               f"{int((time.monotonic() - t_mulai) * 1000)} ms")
         # INFO = pengingat ringan (bukan status risiko, tapi tetap dikirim).
         if risk not in ALERTING_STATUSES and risk != "INFO":
-            print(f"[Pipeline] {log_context} Status {risk} — senyap (tidak ada alert dikirim).")
-            return
-
-        print(f"[Pipeline] {log_context} Status {risk} — mengirim alert ke {sender_id}")
+            if not diminta_user:
+                print(f"[Pipeline] {log_context} Status {risk} — senyap (tidak ada alert dikirim).")
+                return
+            # Client sendiri bertanya ke bot. Senyap di sini terlihat seperti bot
+            # rusak, jadi hasil aman tetap dijawab.
+            nama_file = (os.path.basename(file_path).split("_", 2)[-1]
+                         if file_path else None)
+            ai_warning = _susun_jawaban_aman(urls_pesan, nama_file)
+            print(f"[Pipeline] {log_context} Status {risk} — diminta user, "
+                  f"mengirim jawaban aman ke {sender_id}")
+        else:
+            print(f"[Pipeline] {log_context} Status {risk} — mengirim alert ke {sender_id}")
 
         # [P3] Simpan peringatan pertama ke memori agar AI ingat konteks saat user membalas
         CHAT_MEMORY[sender_id] = [
@@ -986,6 +1015,7 @@ async def ingest_message(
         "original_sender": payload.original_sender,
         "original_message": payload.original_message,
         "msg_id": payload.msg_id, "lampiran_dilewati": payload.lampiran_dilewati,
+        "diminta_user": payload.diminta_user,
     }
     id_antrean = _antrean().tambah(data_kerja)
     background_tasks.add_task(_jalankan_pekerjaan, id_antrean, data_kerja)
@@ -996,7 +1026,8 @@ def _jalankan_pekerjaan(id_antrean: int, d: dict) -> None:
     process_threat_pipeline(
         d["sender_id"], d["platform"], d.get("file_path"), d.get("urls") or [],
         d.get("original_sender"), d.get("original_message"), d.get("msg_id"),
-        d.get("lampiran_dilewati"), id_antrean=id_antrean)
+        d.get("lampiran_dilewati"), id_antrean=id_antrean,
+        diminta_user=bool(d.get("diminta_user")))
 
 
 def _pulihkan_antrean() -> None:

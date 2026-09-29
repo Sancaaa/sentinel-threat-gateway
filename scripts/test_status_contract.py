@@ -316,3 +316,25 @@ def test_error_logs_keep_stack_frames_without_exception_message(core, capsys, ro
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+@pytest.mark.parametrize("diminta_user,alerts", [(True, 1), (False, 0)])
+def test_safe_answered_only_when_user_asked_bot(core, diminta_user, alerts, capsys):
+    # Link yang dikirim client ke bot ("ini aman?") harus dijawab walau SAFE;
+    # pemantauan pasif tetap senyap untuk SAFE.
+    assert ingest(core, diminta_user=diminta_user).status_code == 200
+    assert core.send_alert_to_user.call_count == alerts
+    if alerts:
+        (tujuan, platform, teks, msg_id), _ = core.send_alert_to_user.call_args
+        assert (tujuan, platform, msg_id) == (OWNER, "whatsapp", MESSAGE_ID)
+        assert "TIDAK DITEMUKAN TANDA BAHAYA" in teks
+        # Link di jawaban dijinakkan, dan isi chat user tidak dikutip.
+        assert "hxxps://sentinel-fixture[.]invalid/example" in teks
+        assert PRIVATE_MESSAGE not in teks
+    assert "Status SAFE" in capsys.readouterr().out
+
+
+def test_danger_still_alerts_when_user_asked_bot(core):
+    core.run_hermes_agent.return_value["status"] = "MALICIOUS"
+    assert ingest(core, diminta_user=True).status_code == 200
+    core.send_alert_to_user.assert_called_once_with(OWNER, "whatsapp", "Synthetic report", MESSAGE_ID)
