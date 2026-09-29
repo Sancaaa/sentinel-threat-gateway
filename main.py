@@ -5,6 +5,7 @@ import logging
 import threading
 import traceback
 import requests
+from urllib.parse import urlparse
 from dotenv import load_dotenv
 load_dotenv()
 
@@ -424,10 +425,10 @@ def _cek_ulang_vt(analysis_id: str, sender_id: str, platform: str, nama_file: st
         print(f"[VT-Susulan] {konteks} gagal: {type(e).__name__}")
 
 
-def _sinyal_rantai_redirect(url: str) -> list:
+def _rantai_redirect(url: str) -> dict:
     """
-    Sinyal dari rantai redirect, dibungkus supaya TIDAK PERNAH menggagalkan
-    pipeline.
+    Sinyal + fakta rantai redirect (lihat `redirect_chain.analisis_rantai`),
+    dibungkus supaya TIDAK PERNAH menggagalkan pipeline.
 
     Kenapa dipisah dari `_weak_signals`: fungsi itu murni (tidak menyentuh
     jaringan), sedangkan yang ini melakukan permintaan HTTP dan whois. Kalau
@@ -439,12 +440,12 @@ def _sinyal_rantai_redirect(url: str) -> list:
     lapis kedua untuk hal yang tidak terduga.
     """
     try:
-        from scripts.redirect_chain import sinyal_rantai
-        return sinyal_rantai(url)
+        from scripts.redirect_chain import analisis_rantai
+        return analisis_rantai(url)
     except Exception as e:
         print(f"    [!] Sinyal rantai redirect dilewati untuk {url}: "
               f"{type(e).__name__}: {e}")
-        return []
+        return {"sinyal": [], "diperiksa": False}
 
 
 # ---------- Kecepatan pipeline (docs/RENCANA_PEMINDAI_FILE.md §6) ----------
@@ -500,6 +501,7 @@ class _CacheTTL:
 _CACHE_FILE = _CacheTTL(TTL_CACHE_FILE)
 _CACHE_URL = _CacheTTL(TTL_CACHE_URL)
 _CACHE_HASIL = _CacheTTL(TTL_CACHE_HASIL)
+_CACHE_OSINT = _CacheTTL(TTL_CACHE_URL)  # jejak publik per domain
 
 # Pesan yang SAMA sedang dianalisis (mis. satu link di grup berisi 5 client):
 # yang datang belakangan menunggu hasil yang pertama, bukan menganalisis ulang.
@@ -541,14 +543,82 @@ def _pilih_url_file(url_file: list, sudah: list) -> tuple:
     return dipilih, dilewati
 
 
+BATAS_HALAMAN_CLAMAV = 2 * 1024 * 1024
+
+
+def _clamav_halaman(url: str) -> dict:
+    """
+    Pindai HTML halaman sebuah link dengan ClamAV (signature Html.Phishing.*,
+    JS jahat, dll.). Tiga keadaan sama dengan `clamav_client`; halaman yang
+    tidak bisa diunduh = TIDAK dipindai, bukan bersih. Tidak pernah melempar.
+    """
+    try:
+        from scripts.clamav_client import pindai_bytes
+        isi = b""
+        with requests.get(url, timeout=4, stream=True, allow_redirects=True,
+                          headers={"User-Agent": "Mozilla/5.0 (SENTINEL)"}) as r:
+            for potong in r.iter_content(64 * 1024):
+                isi += potong
+                if len(isi) >= BATAS_HALAMAN_CLAMAV:
+                    break
+        return pindai_bytes(isi[:BATAS_HALAMAN_CLAMAV], timeout=10)
+    except Exception as e:
+        return {"status": "ERROR", "checked": False,
+                "error": f"halaman tidak bisa diunduh untuk ClamAV ({type(e).__name__})"}
+
+
+_KATA_PENIPUAN = ("penipuan", "scam", "phishing", "fraud", "hoax", "palsu", "modus", "malware")
+
+
+def _osint_domain(host: str) -> dict:
+    """
+    Jejak publik sebuah domain (DuckDuckGo lewat `perform_osint_search_detail`).
+
+        {"diperiksa": bool, "jumlah": int, "kaitan_penipuan": bool}
+
+    Hanya menghitung dan mencocokkan kata — isi hasil pencarian tidak pernah
+    diteruskan ke user (teksnya dikendalikan pihak luar). `kaitan_penipuan`
+    hanya True kalau hasil yang MENYEBUT domain itu juga memuat kata penipuan.
+    Di-cache per domain; dipanggil hanya untuk cek yang diminta user supaya
+    pemantauan grup tidak membanjiri DuckDuckGo. Tidak pernah melempar.
+    """
+    host = (host or "").lower().removeprefix("www.")
+    if not host:
+        return {"diperiksa": False}
+    tersimpan = _CACHE_OSINT.ambil(host)
+    if tersimpan is not None:
+        return tersimpan
+    try:
+        from scripts.ai_hermes import perform_osint_search_detail, OSINT_KOSONG
+        detail = perform_osint_search_detail(f'"{host}"')
+    except Exception as e:
+        print(f"    [!] OSINT domain dilewati: {type(e).__name__}")
+        return {"diperiksa": False}
+    if detail.get("penyedia") is None:
+        return {"diperiksa": False}  # semua penyedia gagal — jangan di-cache
+    baris = [] if detail["hasil"] == OSINT_KOSONG else \
+        [b.lower() for b in detail["hasil"].splitlines() if b.strip()]
+    hasil = {"diperiksa": True, "jumlah": len(baris),
+             "kaitan_penipuan": any(host in b and any(k in b for k in _KATA_PENIPUAN)
+                                    for b in baris)}
+    _CACHE_OSINT.simpan(host, hasil)
+    return hasil
+
+
 def _analisis_satu_url(url: str) -> dict:
-    """Satu URL: heuristik + Safe Browsing + (bila perlu) rantai redirect."""
+    """Satu URL: heuristik + Safe Browsing + ClamAV + (bila perlu) rantai redirect."""
     tersimpan = _CACHE_URL.ambil(url)
     if tersimpan is not None:
         return tersimpan
     heuristics = analyze_url_heuristics(url)
     gsb_result = check_url_safebrowsing(url)
-    data = {"url": url, "heuristics": heuristics, "safe_browsing": gsb_result}
+    clamav = _clamav_halaman(url)
+    data = {"url": url, "heuristics": heuristics, "safe_browsing": gsb_result,
+            "clamav": clamav}
+    if clamav.get("found"):
+        print(f"    -> ClamAV: halaman {url} TERDETEKSI {clamav.get('nama')}")
+    elif not clamav.get("checked"):
+        print(f"    [!] ClamAV TIDAK memindai halaman {url} — {clamav.get('error')}")
 
     # `is_threat` tidak ada saat Safe Browsing SKIPPED/ERROR — "tidak bisa
     # memeriksa" tidak boleh terbaca sebagai "diperiksa, bersih".
@@ -560,13 +630,16 @@ def _analisis_satu_url(url: str) -> dict:
         data["safe_browsing_unchecked_reason"] = alasan
 
     data["berbahaya"] = bool(heuristics.get("risk_verdict") == "PHISHING_RISK"
-                             or gsb_result.get("is_threat"))
+                             or gsb_result.get("is_threat") or clamav.get("found"))
     data["sinyal_lemah"] = []
     if not data["berbahaya"]:
         # Rantai redirect hanya untuk URL yang belum terbukti berbahaya: hasilnya
         # tidak mengubah vonis URL berbahaya, tapi ongkos waktunya nyata.
         sig = list(_weak_signals(heuristics))
-        sig_rantai = _sinyal_rantai_redirect(url)
+        rantai = _rantai_redirect(url)
+        # Faktanya disimpan untuk menjelaskan hasil ke user (`_alasan_url`).
+        data["rantai"] = rantai
+        sig_rantai = list(rantai.get("sinyal") or [])
         if sig_rantai:
             sig += sig_rantai
             data["redirect_signals"] = sig_rantai
@@ -609,8 +682,126 @@ _JUDUL_RISIKO = {
 }
 
 
+# Jenis ancaman Google Safe Browsing -> (nama, akibatnya bagi korban).
+_JENIS_ANCAMAN_GSB = {
+    "MALWARE": ("malware",
+                "situs ini diketahui menyebarkan program jahat yang bisa mencuri data atau merusak HP"),
+    "SOCIAL_ENGINEERING": ("phishing/penipuan",
+                           "halaman ini meniru situs resmi untuk mencuri password, OTP, atau data rekening"),
+    "UNWANTED_SOFTWARE": ("software tidak diinginkan",
+                          "situs ini menawarkan aplikasi yang diam-diam mengubah atau memata-matai perangkat"),
+    "POTENTIALLY_HARMFUL_APPLICATION": ("aplikasi berbahaya",
+                                        "aplikasi dari situs ini berpotensi membahayakan HP dan data Anda"),
+}
+
+
+def _umur_terbaca(hari: int) -> str:
+    if hari >= 365:
+        return f"±{hari // 365} tahun"
+    if hari >= 60:
+        return f"±{hari // 30} bulan"
+    return f"{hari} hari"
+
+
+def _alasan_osint(osint: Optional[dict], host: str) -> Optional[str]:
+    if not osint:
+        return None  # OSINT tidak diminta untuk pesan ini
+    if not osint.get("diperiksa"):
+        return "OSINT: pencarian jejak publik gagal dijalankan — belum diperiksa"
+    if osint.get("kaitan_penipuan"):
+        return (f"OSINT: ada hasil pencarian publik yang mengaitkan *{host}* dengan "
+                f"penipuan/scam — perlu ekstra hati-hati")
+    if not osint.get("jumlah"):
+        return (f"OSINT: *{host}* hampir tidak punya jejak publik di internet — situs "
+                f"yang tidak dikenal perlu diwaspadai")
+    return (f"OSINT: *{host}* dikenal publik, dan hasil pencarian teratas tidak "
+            f"memuat laporan penipuan")
+
+
+def _alasan_clamav(d: dict) -> Optional[str]:
+    c = d.get("clamav")
+    if not c:
+        return None
+    if c.get("found"):
+        return f"Antivirus ClamAV mendeteksi isi halaman sebagai *{c.get('nama')}*"
+    if c.get("checked"):
+        return "Antivirus ClamAV memindai isi halaman: tidak ada kode jahat terdeteksi"
+    return "Antivirus ClamAV tidak sempat memindai isi halaman"
+
+
+def _alasan_url(d: dict, maks: int = 3, osint: Optional[dict] = None) -> list:
+    """
+    Alasan di balik vonis satu URL, untuk dibaca user. Hanya dari hasil
+    pemeriksa (`_analisis_satu_url`) — tidak ada kalimat yang tidak didukung
+    data. Pemeriksaan yang TIDAK jalan disebut apa adanya, bukan dianggap lulus.
+
+    Judul halaman sengaja TIDAK dikutip: teks itu dikendalikan pemilik situs,
+    dan penipu bisa menitipkan ajakan ("Login di sini ...") lewat pesan kita.
+    """
+    heur = d.get("heuristics") or {}
+    gsb = d.get("safe_browsing") or {}
+    rantai = d.get("rantai") or {}
+    semua = [i for i in heur.get("indicators") or [] if isinstance(i, str)]
+    halaman_terbaca = bool(heur) and not any(i.startswith("Gagal mengambil DOM") for i in semua)
+    indikator = [i for i in semua if not i.startswith("Gagal mengambil DOM")]
+
+    # Domain ditulis dijinakkan ([.]) supaya WhatsApp tidak menjadikannya link.
+    host = (urlparse(d.get("url") or "").hostname or "").removeprefix("www.")
+    host_aman = host.replace(".", "[.]")
+    teks_osint = _alasan_osint(osint, host_aman) if host else None
+    teks_clamav = _alasan_clamav(d)
+
+    if d.get("berbahaya"):
+        alasan = []
+        if gsb.get("is_threat"):
+            tipe = gsb.get("threat_type")
+            nama, akibat = _JENIS_ANCAMAN_GSB.get(tipe, (tipe or "ancaman", ""))
+            alasan.append(f"Google Safe Browsing mencatatnya sebagai *{nama}*"
+                          + (f" — {akibat}" if akibat else ""))
+        if (d.get("clamav") or {}).get("found"):
+            alasan.append(teks_clamav)
+        alasan += indikator
+        if teks_osint and (osint or {}).get("kaitan_penipuan"):
+            alasan.append(teks_osint)
+        return alasan[:maks]
+
+    alasan = [("Tidak ada di daftar hitam Google Safe Browsing (database situs "
+               "phishing & malware milik Google)")
+              if d.get("safe_browsing_checked")
+              else "Google Safe Browsing tidak sempat memeriksa link ini"]
+    alasan += [t for t in (teks_clamav, teks_osint) if t]
+
+    umur = rantai.get("umur_hari")
+    if isinstance(umur, int) and umur >= 30:
+        alasan.append(f"Domain sudah terdaftar {_umur_terbaca(umur)} — situs penipuan "
+                      f"biasanya baru dibuat beberapa hari/minggu")
+
+    if not indikator:
+        alasan.append("Nama domain tidak memakai akhiran berisiko (.xyz, .top, dll.) "
+                      "dan tidak mencatut nama bank/layanan")
+
+    if not halaman_terbaca:
+        alasan.append("Isi halaman tidak bisa dibuka untuk diperiksa")
+    elif not heur.get("has_password_field"):
+        alasan.append("Halaman tidak berisi formulir password atau data login")
+
+    if rantai.get("diperiksa") and not d.get("redirect_signals"):
+        hop = rantai.get("jumlah_hop") or 0
+        akhir = rantai.get("domain_akhir")
+        alasan.append("Link langsung menuju situsnya, tanpa pengalihan tersembunyi"
+                      if hop == 0 or not akhir
+                      else f"Dialihkan {hop}x, tujuan akhirnya tetap "
+                           f"*{akhir.replace('.', '[.]')}*")
+
+    # Sinyal lemah yang dinilai Hermes tidak cukup untuk curiga tetap
+    # disebutkan — tepat setelah Safe Browsing, supaya tidak terpotong `maks`.
+    catatan = [f"Catatan: {s}" for s in d.get("sinyal_lemah") or []]
+    return (alasan[:1] + catatan + alasan[1:])[:maks]
+
+
 def _susun_alert_deterministik(risk: str, nama_file: Optional[str], temuan_file: list,
-                               url_berbahaya: list, catatan: list) -> str:
+                               url_berbahaya: list, catatan: list,
+                               alasan_url: Optional[list] = None) -> str:
     """
     Alert tanpa LLM: dipakai saat bukti sudah pasti (CRITICAL — tidak perlu
     menunggu Hermes) atau saat Hermes melewati batas waktu. Setiap kalimat
@@ -623,8 +814,12 @@ def _susun_alert_deterministik(risk: str, nama_file: Optional[str], temuan_file:
         baris.append(f"Link berbahaya: {_jinakkan_url(u)}")
     temuan_utama = sorted((t for t in temuan_file if t["tingkat"] != "INFO"),
                           key=lambda t: URUTAN_TINGKAT_FILE.index(t["tingkat"]), reverse=True)
-    if temuan_utama or catatan:
-        baris += ["", "*Yang ditemukan:*"]
+    alasan_url = list(dict.fromkeys(alasan_url or []))
+    if temuan_utama or catatan or alasan_url:
+        baris += ["", "*Kenapa berbahaya:*" if alasan_url and not temuan_utama
+                  else "*Yang ditemukan:*"]
+        for a in alasan_url[:4]:
+            baris.append(f"• {a}")
         for t in temuan_utama[:6]:
             baris.append(f"• {t['penjelasan']}")
         for c in catatan[:3]:
@@ -636,19 +831,39 @@ def _susun_alert_deterministik(risk: str, nama_file: Optional[str], temuan_file:
     return "\n".join(baris)
 
 
-def _susun_jawaban_aman(urls: list, nama_file: Optional[str]) -> str:
+def _susun_jawaban_aman(urls: list, nama_file: Optional[str],
+                        hasil_file: Optional[dict] = None) -> str:
     """
     Jawaban untuk link/file yang DIKIRIM client ke bot dan hasilnya SAFE.
     Sengaja tidak menjanjikan "pasti aman": pemeriksaan hanya bisa bilang
-    tidak ada tanda bahaya yang ditemukan.
+    tidak ada tanda bahaya yang ditemukan — dan menyebut apa saja yang dicek.
     """
     baris = ["✅ *SENTINEL — TIDAK DITEMUKAN TANDA BAHAYA*", ""]
+    ada_alasan = False
     if nama_file:
         baris.append(f"File: *{nama_file}*")
-    for u in urls[:5]:
+        tf = (hasil_file or {}).get("threat_findings") or {}
+        if "clamav_checked" in tf:
+            baris.append("• Antivirus ClamAV memindai file ini: tidak ada virus terdeteksi"
+                         if tf["clamav_checked"]
+                         else "• Antivirus ClamAV tidak sempat memindai file ini")
+            ada_alasan = True
+    for u in urls[:3]:
         baris.append(f"Link: {_jinakkan_url(u)}")
-    baris += ["", "Pemeriksaan kami tidak menemukan tanda phishing atau malware.",
-              "", "Tetap waspada: jangan masukkan password, OTP, PIN, atau data "
+        # Hasil cek URL biasanya masih di cache (TTL sama dengan cache hasil);
+        # kalau sudah kedaluwarsa, cek ulang — cepat dan ikut di-cache lagi.
+        try:
+            d = _CACHE_URL.ambil(u) or _analisis_satu_url(u)
+        except Exception as e:
+            print(f"    [!] Alasan untuk jawaban aman tidak tersedia: {type(e).__name__}")
+            continue
+        osint = _osint_domain(urlparse(u).hostname or "")
+        for a in _alasan_url(d, maks=7 if len(urls) == 1 else 3, osint=osint):
+            baris.append(f"• {a}")
+            ada_alasan = True
+    if not ada_alasan:
+        baris += ["", "Pemeriksaan kami tidak menemukan tanda phishing atau malware."]
+    baris += ["", "Tetap waspada: jangan masukkan password, OTP, PIN, atau data "
               "rekening kalau halamannya memintanya tanpa alasan jelas."]
     return "\n".join(baris)
 
@@ -664,7 +879,7 @@ def _jadwalkan_cek_vt(tertunda: dict, file_path: str, sender_id: str, platform: 
 
 def _analisis_pesan(scan_report, log_context, t_mulai, sisa_waktu, urls_pesan, sha_file,
                     file_path, lampiran_dilewati, sender_id, platform, original_sender,
-                    original_message, msg_id, kunci_hasil):
+                    original_message, msg_id, kunci_hasil, diminta_user=False):
     """Analisis lengkap satu pesan. Kembalikan (risk, teks_alert)."""
     # --- Lapis 2: PINDAI ISI FILE (scripts/file_scanner.py) ---------------
     #
@@ -704,7 +919,7 @@ def _analisis_pesan(scan_report, log_context, t_mulai, sisa_waktu, urls_pesan, s
                        f"{BATAS_URL_FILE} domain berbeda). Belum diperiksa ≠ aman.")
         scan_report["threat_findings"]["url_file_tidak_diperiksa"] = dilewati
 
-    url_berbahaya, weak_signal_urls = [], []
+    url_berbahaya, weak_signal_urls, alasan_bahaya = [], [], []
     if extracted_urls:
         t0 = time.monotonic()
         print(f"[Lapis 3] {log_context} Menganalisis {len(extracted_urls)} URL (paralel)...")
@@ -715,6 +930,10 @@ def _analisis_pesan(scan_report, log_context, t_mulai, sisa_waktu, urls_pesan, s
         for d in url_results:
             if d.get("berbahaya"):
                 url_berbahaya.append(d["url"])
+                # OSINT hanya untuk cek yang diminta user (lihat `_osint_domain`).
+                osint = (_osint_domain(urlparse(d["url"]).hostname or "")
+                         if diminta_user else None)
+                alasan_bahaya += _alasan_url(d, maks=4, osint=osint)
             elif d.get("sinyal_lemah"):
                 weak_signal_urls.append({"url": d["url"], "signals": d["sinyal_lemah"],
                                          "heuristics": d.get("heuristics", {})})
@@ -735,7 +954,8 @@ def _analisis_pesan(scan_report, log_context, t_mulai, sisa_waktu, urls_pesan, s
                  else (lampiran_dilewati or {}).get("nama"))
 
     def teks_cadangan(r):
-        return _susun_alert_deterministik(r, nama_file, temuan_file, url_berbahaya, catatan)
+        return _susun_alert_deterministik(r, nama_file, temuan_file, url_berbahaya, catatan,
+                                          alasan_bahaya)
 
     vt_tertunda = hasil_file.get("vt_tertunda") if hasil_file else None
 
@@ -878,8 +1098,9 @@ def process_threat_pipeline(
         # Satu link/file di grup berisi N client dulu dianalisis N kali (N kali
         # kuota VirusTotal, N kali Hermes). Kuncinya TIDAK memuat sender_id:
         # isi yang sama menghasilkan alert yang sama, siapa pun penerimanya.
+        # `diminta_user` ikut kunci: alertnya memuat OSINT, alert pasif tidak.
         kunci_hasil = repr((sha_file, tuple(urls_pesan), repr(lampiran_dilewati),
-                            original_sender or "", original_message or ""))
+                            original_sender or "", original_message or "", diminta_user))
         with _KUNCI_ANALISIS:
             penanda = _SEDANG_DIANALISIS.get(kunci_hasil)
             pemilik_analisis = penanda is None
@@ -914,7 +1135,7 @@ def process_threat_pipeline(
                     risk, ai_warning = _analisis_pesan(
                         scan_report, log_context, t_mulai, sisa_waktu, urls_pesan, sha_file,
                         file_path, lampiran_dilewati, sender_id, platform, original_sender,
-                        original_message, msg_id, kunci_hasil)
+                        original_message, msg_id, kunci_hasil, diminta_user)
         finally:
             if pemilik_analisis:
                 with _KUNCI_ANALISIS:
@@ -932,7 +1153,8 @@ def process_threat_pipeline(
             # rusak, jadi hasil aman tetap dijawab.
             nama_file = (os.path.basename(file_path).split("_", 2)[-1]
                          if file_path else None)
-            ai_warning = _susun_jawaban_aman(urls_pesan, nama_file)
+            ai_warning = _susun_jawaban_aman(
+                urls_pesan, nama_file, _CACHE_FILE.ambil(sha_file) if sha_file else None)
             print(f"[Pipeline] {log_context} Status {risk} — diminta user, "
                   f"mengirim jawaban aman ke {sender_id}")
         else:

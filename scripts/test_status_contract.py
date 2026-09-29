@@ -58,7 +58,9 @@ def core(monkeypatch, tmp_path):
     module = load_core()
     monkeypatch.setattr(module, "analyze_url_heuristics", Mock(return_value={"risk_verdict": "LOW_RISK"}))
     monkeypatch.setattr(module, "check_url_safebrowsing", Mock(return_value={"is_threat": False}))
-    monkeypatch.setattr(module, "_sinyal_rantai_redirect", Mock(return_value=[]))
+    monkeypatch.setattr(module, "_rantai_redirect", Mock(return_value={"sinyal": [], "diperiksa": False}))
+    monkeypatch.setattr(module, "_clamav_halaman", Mock(return_value={"checked": False, "error": "fixture"}))
+    monkeypatch.setattr(module, "_osint_domain", Mock(return_value={"diperiksa": False}))
     monkeypatch.setattr(module, "run_hermes_agent", Mock(return_value={
         "ok": True, "alert": "Synthetic report", "status": "SAFE",
         "reason": "fixture", "trace": [], "steps_used": 1, "fell_back": False,
@@ -338,3 +340,91 @@ def test_danger_still_alerts_when_user_asked_bot(core):
     core.run_hermes_agent.return_value["status"] = "MALICIOUS"
     assert ingest(core, diminta_user=True).status_code == 200
     core.send_alert_to_user.assert_called_once_with(OWNER, "whatsapp", "Synthetic report", MESSAGE_ID)
+
+
+def test_safe_answer_explains_what_was_checked(core):
+    assert ingest(core, diminta_user=True).status_code == 200
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args
+    assert "• Tidak ada di daftar hitam Google Safe Browsing" in teks
+    assert "• Halaman tidak berisi formulir password atau data login" in teks
+    # Rantai redirect tidak diperiksa (mock) -> tidak boleh diklaim lulus.
+    assert "pengalihan" not in teks and "Dialihkan" not in teks
+    # Ringkas: judul + link + maks 5 alasan + pengingat.
+    assert teks.count("• ") <= 5
+
+
+def test_safe_answer_uses_redirect_and_domain_age_facts(core):
+    core._rantai_redirect.return_value = {
+        "sinyal": [], "diperiksa": True, "jumlah_hop": 0,
+        "domain_akhir": "sentinel-fixture.invalid", "umur_hari": 4400}
+    assert ingest(core, diminta_user=True).status_code == 200
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args
+    assert "Domain sudah terdaftar ±12 tahun" in teks
+    assert "Link langsung menuju situsnya, tanpa pengalihan tersembunyi" in teks
+
+
+def test_safe_answer_admits_unchecked_safe_browsing(core):
+    core.check_url_safebrowsing.return_value = {"status": "SKIPPED", "reason": "no key"}
+    assert ingest(core, diminta_user=True).status_code == 200
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args
+    assert "Google Safe Browsing tidak sempat memeriksa" in teks
+    assert "daftar hitam" not in teks
+
+
+def test_danger_alert_explains_why(core):
+    core.check_url_safebrowsing.return_value = {"is_threat": True, "threat_type": "MALWARE"}
+    assert ingest(core, diminta_user=True).status_code == 200
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args
+    assert "*Kenapa berbahaya:*" in teks
+    assert "Google Safe Browsing mencatatnya sebagai *malware* — situs ini diketahui" in teks
+
+
+def test_safe_answer_includes_clamav_and_osint(core):
+    core._clamav_halaman.return_value = {"checked": True, "found": False}
+    core._osint_domain.return_value = {"diperiksa": True, "jumlah": 3, "kaitan_penipuan": False}
+    assert ingest(core, diminta_user=True).status_code == 200
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args
+    assert "• Antivirus ClamAV memindai isi halaman: tidak ada kode jahat terdeteksi" in teks
+    # Domain dijinakkan supaya WhatsApp tidak menjadikannya link.
+    assert "• OSINT: *sentinel-fixture[.]invalid* dikenal publik" in teks
+
+
+def test_clamav_detection_on_page_is_dangerous(core):
+    core._clamav_halaman.return_value = {"checked": True, "found": True, "nama": "Html.Phishing.Bank-1"}
+    assert ingest(core).status_code == 200  # pemantauan pasif pun kena
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args
+    assert "SENTINEL — BAHAYA" in teks
+    assert "ClamAV mendeteksi isi halaman sebagai *Html.Phishing.Bank-1*" in teks
+    # OSINT tidak dijalankan untuk pemantauan pasif.
+    core._osint_domain.assert_not_called()
+
+
+def test_osint_scam_link_shown_on_danger_when_user_asked(core):
+    core.check_url_safebrowsing.return_value = {"is_threat": True, "threat_type": "SOCIAL_ENGINEERING"}
+    core._osint_domain.return_value = {"diperiksa": True, "jumlah": 2, "kaitan_penipuan": True}
+    assert ingest(core, diminta_user=True).status_code == 200
+    (_, _, teks, _), _ = core.send_alert_to_user.call_args
+    assert "*phishing/penipuan*" in teks
+    assert "OSINT: ada hasil pencarian publik yang mengaitkan" in teks
+
+
+@pytest.mark.parametrize("hasil,jumlah,kaitan", [
+    ("  1. Contoh Situs — beranda resmi contoh.id\n  2. contoh.id - Wikipedia", 2, False),
+    ("  1. Awas penipuan contoh.id minta OTP — laporan warga", 1, True),
+    # Kata "scam" tanpa menyebut domainnya tidak dianggap kaitan.
+    ("  1. Tips hindari scam online — umum", 1, False),
+])
+def test_osint_domain_counts_and_links_scam_only_with_domain(core, monkeypatch, hasil, jumlah, kaitan):
+    import scripts.ai_hermes as ah
+    asli = load_core()._osint_domain  # fixture mem-mock versi `core`
+    monkeypatch.setattr(ah, "perform_osint_search_detail",
+                        Mock(return_value={"hasil": hasil, "penyedia": "ddgs", "dicoba": []}))
+    assert asli("www.contoh.id") == {"diperiksa": True, "jumlah": jumlah, "kaitan_penipuan": kaitan}
+
+
+def test_osint_domain_failure_is_not_clean(core, monkeypatch):
+    import scripts.ai_hermes as ah
+    asli = load_core()._osint_domain
+    monkeypatch.setattr(ah, "perform_osint_search_detail",
+                        Mock(return_value={"hasil": ah.OSINT_KOSONG, "penyedia": None, "dicoba": []}))
+    assert asli("contoh.id") == {"diperiksa": False}

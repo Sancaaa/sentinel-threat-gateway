@@ -387,10 +387,26 @@ def sinyal_rantai(url: str) -> List[str]:
     Mengembalikan daftar kalimat siap-tampil (Bahasa Indonesia). Daftar KOSONG
     berarti tidak ada yang mencurigakan. Tidak pernah melempar.
 
-    Dipanggil dari main.py untuk mengisi `_weak_signals`. Fungsi ini SENGAJA
-    tidak mengembalikan vonis apa pun — hanya sinyal.
+    Fungsi ini SENGAJA tidak mengembalikan vonis apa pun — hanya sinyal.
+    """
+    return analisis_rantai(url)["sinyal"]
+
+
+def analisis_rantai(url: str) -> Dict[str, Any]:
+    """
+    Sinyal rantai redirect BESERTA fakta yang dipakai untuk menilainya:
+
+        {"sinyal": [...], "diperiksa": bool, "jumlah_hop": int,
+         "domain_akhir": str, "umur_hari": int | None}
+
+    Fakta dipakai main.py untuk menjelaskan ke user APA yang sudah dicek
+    ("langsung menuju X", "domain terdaftar 12 tahun"), bukan hanya yang
+    janggal. `umur_hari` None berarti umur tidak diketahui — BUKAN domain lama.
+    Tidak pernah melempar.
     """
     sinyal: List[str] = []
+    fakta: Dict[str, Any] = {"sinyal": sinyal, "diperiksa": False, "jumlah_hop": 0,
+                             "domain_akhir": "", "umur_hari": None}
     try:
         rantai = ikuti_rantai(url)
         hops = rantai.get("hops") or [url]
@@ -400,6 +416,8 @@ def sinyal_rantai(url: str) -> List[str]:
         ujung_akhir = hops[-1]
         host_pertama = _normalisasi_domain(ujung_pertama)
         host_akhir = _normalisasi_domain(ujung_akhir)
+        fakta.update(diperiksa=bool(rantai.get("ok")),
+                     jumlah_hop=rantai.get("jumlah_hop", 0), domain_akhir=host_akhir)
 
         # --- Sinyal 1: panjang rantai ---
         if rantai.get("jumlah_hop", 0) > HOP_MENCURIGAKAN:
@@ -451,18 +469,22 @@ def sinyal_rantai(url: str) -> List[str]:
             # kita akan salah menyimpulkan "domain tidak ada".
             if rantai.get("ok"):
                 umur = _umur_domain(host_akhir)
+                # Tanggal di masa depan = data registry rusak; jangan dipakai.
+                if umur.get("ok") and isinstance(umur.get("umur_hari"), int) \
+                        and umur["umur_hari"] >= 0:
+                    fakta["umur_hari"] = umur["umur_hari"]
                 if umur.get("ok") and umur.get("domain_baru"):
                     sinyal.append(
                         f"Domain tujuan baru didaftarkan "
                         f"({umur.get('umur_hari')} hari lalu)"
                     )
 
-        return sinyal
+        return fakta
     except Exception as e:
         # Analisis sinyal TIDAK BOLEH menggagalkan pipeline. Kalau ada yang
         # tidak terduga, lewati saja sinyalnya.
         print(f"    [!] Analisis rantai redirect dilewati: {type(e).__name__}: {e}")
-        return sinyal
+        return fakta
 
 
 def reset_cache() -> None:

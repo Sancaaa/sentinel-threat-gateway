@@ -21,6 +21,7 @@ Tiga keadaan, sama seperti klien VirusTotal, dan TIDAK PERNAH melempar:
 mengirim file sampai 32 MB, jadi di server set `StreamMaxLength 40M`. Kalau
 tidak, file besar dilaporkan "tidak dipindai" (bukan bersih).
 """
+import io
 import os
 import socket
 import struct
@@ -92,12 +93,29 @@ def versi() -> Optional[str]:
 
 def pindai_berkas(path: str, timeout: float = TIMEOUT_DETIK) -> Dict[str, Any]:
     """Pindai satu file lewat INSTREAM. Lihat docstring modul untuk tiga keadaan."""
+    if not _alamat():
+        return _pindai_aliran(None, timeout)  # SKIPPED: clamd tidak dikonfigurasi
+    try:
+        f = open(path, "rb")
+    except OSError as e:
+        return {"status": "ERROR", "checked": False,
+                "error": f"File tidak bisa dibaca ({type(e).__name__}) — tidak dipindai."}
+    with f:
+        return _pindai_aliran(f, timeout)
+
+
+def pindai_bytes(data: bytes, timeout: float = TIMEOUT_DETIK) -> Dict[str, Any]:
+    """Pindai isi di memori (mis. HTML halaman dari sebuah link). Tiga keadaan sama."""
+    return _pindai_aliran(io.BytesIO(data), timeout)
+
+
+def _pindai_aliran(f, timeout: float) -> Dict[str, Any]:
     alamat = _alamat()
     if not alamat:
         return {"status": "SKIPPED", "checked": False,
                 "error": "ClamAV (clamd) tidak dikonfigurasi — file tidak dipindai antivirus lokal."}
     try:
-        with _sambung(alamat, timeout) as s, open(path, "rb") as f:
+        with _sambung(alamat, timeout) as s:
             s.sendall(b"zINSTREAM\0")
             for potong in iter(lambda: f.read(UKURAN_POTONGAN), b""):
                 s.sendall(struct.pack("!I", len(potong)) + potong)

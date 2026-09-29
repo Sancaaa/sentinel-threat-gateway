@@ -32,7 +32,7 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 LATENSI = {  # detik nyata, kondisi normal (bukan terburuk)
-    "heuristik": 1.5, "safebrowsing": 0.4, "redirect": 2.5, "hermes": 25.0,
+    "heuristik": 1.5, "safebrowsing": 0.4, "redirect": 2.5, "clamav": 1.0, "hermes": 25.0,
 }
 
 
@@ -78,7 +78,8 @@ def main():
 
     core.analyze_url_heuristics = jeda("heuristik", {"risk_verdict": "LOW_RISK"})
     core.check_url_safebrowsing = jeda("safebrowsing", {"is_threat": False})
-    core._sinyal_rantai_redirect = jeda("redirect", [])
+    core._rantai_redirect = jeda("redirect", {"sinyal": [], "diperiksa": False})
+    core._clamav_halaman = jeda("clamav", {"checked": True, "found": False})
     core.run_hermes_agent = hermes
     core.send_alert_to_user = lambda sid, pf, teks, mid=None: (
         selesai.setdefault(mid, time.perf_counter()), {"ok": True})[1]
